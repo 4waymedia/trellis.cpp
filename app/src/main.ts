@@ -12,6 +12,7 @@ import { buildHandoff } from "./handoff";
 import { fovOf, paramChips, tileLabel } from "./options";
 import { getPrefs } from "./prefs";
 import { GenerationQueue } from "./queue";
+import { RigView } from "./rig";
 import { renderSettings } from "./settings";
 import { StageTracker } from "./stages";
 import { initTitlebar } from "./titlebar";
@@ -53,6 +54,7 @@ const sourceBtn = $<HTMLButtonElement>("source-btn");
 const sourcePanel = $("source-panel");
 const sourceImg = $<HTMLImageElement>("source-img");
 const shadeSeg = $("shade-seg");
+const rigBtn = $<HTMLButtonElement>("rig-btn");
 const resetViewBtn = $<HTMLButtonElement>("reset-view");
 const saveGlbBtn = $<HTMLButtonElement>("save-glb");
 const exportBtn = $<HTMLButtonElement>("export-handoff");
@@ -67,6 +69,7 @@ const setupBanner = $("setup-banner");
 // ---- state ----
 initTitlebar();
 const viewer = new Viewer($("viewer-mount"));
+const rig = new RigView($("viewer-mount"), $("rig-panel"));
 let inputImage: Blob | null = null;
 let inputName = "input.png";
 let currentGlb: Blob | null = null;
@@ -621,6 +624,23 @@ function setViewerTools(on: boolean): void {
 }
 resetViewBtn.addEventListener("click", () => viewer.resetView());
 
+/** Rig view (rig.ts): the skeleton and joint test. Off unless the model has a skeleton. */
+function setRigOpen(open: boolean): void {
+  rig.setOpen(open);
+  rigBtn.classList.toggle("on", rig.isOpen);
+  rigBtn.setAttribute("aria-pressed", String(rig.isOpen));
+}
+rigBtn.addEventListener("click", () => setRigOpen(!rig.isOpen));
+viewer.onModel = () => {
+  const wasOpen = rig.isOpen;
+  rig.attach(viewer.rigScene);
+  rigBtn.disabled = !rig.hasRig;
+  rigBtn.title = rig.hasRig
+    ? `Show the skeleton (${rig.jointCount} joints) and test how it bends`
+    : "This model has no skeleton";
+  setRigOpen(wasOpen);
+};
+
 type Shade = "textured" | "clay" | "wireframe" | "colorwire";
 
 /**
@@ -682,8 +702,18 @@ exportBtn.addEventListener("click", async () => {
 
 saveGlbBtn.addEventListener("click", async () => {
   if (!currentGlb) return;
-  const bytes = new Uint8Array(await currentGlb.arrayBuffer());
-  const base = currentName.replace(/\.[^.]+$/, "") || "model";
+  // Moved joints (rig.ts) go into a copy; the original stays as loaded.
+  let glb = currentGlb;
+  if (rig.isEdited) {
+    try {
+      glb = await rig.exportGlb(currentGlb);
+    } catch (e) {
+      toast(`Couldn't save the moved joints: ${(e as Error).message}`, "err");
+      return;
+    }
+  }
+  const bytes = new Uint8Array(await glb.arrayBuffer());
+  const base = (currentName.replace(/\.[^.]+$/, "") || "model") + (glb !== currentGlb ? "_rig" : "");
   const ok = await saveBytes(`${base}.glb`, bytes);
   if (ok) toast("Saved", "ok");
 });

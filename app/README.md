@@ -14,6 +14,7 @@ don't need this directory unless you're developing the app.
 src/            web UI (Vite + TypeScript, framework-free)
   api.ts        POST /generate, GET /health against trellis-server
   viewer.ts     <model-viewer> wrapper (vendored in public/vendor): clay mode, turnaround sheets
+  rig.ts        rig view: skeleton overlay, joint tree, test rotation, move joints (saved as a _rig copy)
   store.ts      IndexedDB gallery (input + GLB + thumbnail blobs)
   queue.ts      in-memory generation queue + its editable "Up next" cards (server runs one job at a time)
   sortable.ts   drag-to-reorder for the queue cards (pointer events, no library)

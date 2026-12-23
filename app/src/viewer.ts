@@ -14,6 +14,8 @@
 //   - Turnaround sheets: four views around the model composited into one
 //     labelled PNG, for the modeler handoff package.
 
+import type { RigScene } from "./rig";
+
 // Minimal structural types for the parts of model-viewer's materials API we use
 // (model-viewer 2.x: `model.materials[i].pbrMetallicRoughness`).
 type RGBA = [number, number, number, number];
@@ -53,6 +55,11 @@ interface ThreeMaterial {
 }
 interface ThreeObject {
   isMesh?: boolean;
+  /** Rigged (skinned) meshes only. */
+  isSkinnedMesh?: boolean;
+  skeleton?: unknown;
+  bindMatrix?: unknown;
+  bind?(skeleton: unknown, bindMatrix: unknown): void;
   userData: Record<string, unknown>;
   geometry?: unknown;
   material?: ThreeMaterial | ThreeMaterial[];
@@ -180,6 +187,9 @@ export class Viewer {
   /** Model materials switched to wireframe by the "textured" style. */
   private wiredMaterials: ThreeMaterial[] = [];
 
+  /** Called after each model load, once shading is applied (used by the rig view). */
+  onModel: (() => void) | null = null;
+
   constructor(mount: HTMLElement) {
     const mv = document.createElement("model-viewer") as ModelViewerEl;
     mv.setAttribute("camera-controls", "");
@@ -206,6 +216,7 @@ export class Viewer {
         if (this.clay) this.applyClay();
         this.removeWireframe(); // the old overlays left with the old model
         if (this.wire) this.applyWireframe();
+        this.onModel?.();
         resolve();
       };
       const onError = (e: Event) => {
@@ -267,6 +278,12 @@ export class Viewer {
       if (wasClay) this.setClay(true);
       if (wasWire) this.setWireframe(true);
     }
+  }
+
+  /** The three.js scene for the rig view, or null if this model-viewer build hides it (see threeSceneOf). */
+  get rigScene(): RigScene | null {
+    const scene = threeSceneOf(this.el) as (ThreeScene & Partial<RigScene>) | null;
+    return scene?.camera ? (scene as RigScene) : null;
   }
 
   // ---- clay mode ----
@@ -389,6 +406,8 @@ export class Viewer {
       lines.opacity = WIRE_OPACITY;
       lines.depthWrite = false;
       const overlay = new MeshCtor(mesh.geometry, lines);
+      // On a rigged model MeshCtor is SkinnedMesh, which can't be drawn without a skeleton.
+      if (mesh.isSkinnedMesh) overlay.bind?.(mesh.skeleton, mesh.bindMatrix);
       overlay.userData[WIRE_TAG] = true;
       mesh.add(overlay);
       this.overlays.push(overlay);

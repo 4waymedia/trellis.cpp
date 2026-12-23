@@ -149,6 +149,9 @@
             </div>
           </div>
 
+          <!-- Rig view: joint tree + test rotation (rig.ts fills it). -->
+          <div id="rig-panel" class="rig-panel glass hidden" aria-label="Rig"></div>
+
           <!-- Bottom bar: view tools on the left, export on the right. Always shown;
                the buttons stay disabled until a model is loaded. -->
           <div class="viewer-bottom">
@@ -162,6 +165,8 @@
                 <button data-shade="colorwire" class="seg-opt" role="radio" aria-checked="false"
                   title="Triangles in the texture's colors, no surface: where each color sits, hidden parts included">Color wire</button>
               </div>
+              <button id="rig-btn" class="glass-btn" aria-pressed="false" disabled
+                title="Open a rigged .glb to see its skeleton">Rig</button>
               <button id="reset-view" class="glass-btn" disabled>Reset view</button>
             </div>
             <div class="viewer-actions">
