@@ -493,7 +493,10 @@ line.rig-axis:hover, circle.rig-axis:hover { stroke-width: 5; }
 .rig-panel {
   position: absolute; top: 16px; right: 16px; bottom: 62px; width: 230px;
   display: flex; flex-direction: column; gap: 8px; padding: 10px; border-radius: var(--r-card);
+  overflow-y: auto; /* the joint tree shrinks first; below its minimum the whole panel scrolls */
 }
+.rig-panel > * { flex-shrink: 0; }
+.rig-panel > .rig-tree, .rig-panel > .rig-create-fields { flex-shrink: 1; }
 /* Make room, so the panel never covers the model. */
 .viewer-panel:has(.rig-panel:not(.hidden)) .viewer-mount { right: 246px; }
 .seg.rig-kinds { grid-auto-flow: row; grid-template-columns: 1fr 1fr; }
@@ -512,6 +515,10 @@ line.rig-axis:hover, circle.rig-axis:hover { stroke-width: 5; }
 .rig-title { font-size: 13px; font-weight: 500; }
 .rig-detail { font-size: 11px; color: var(--text-secondary); }
 .rig-detail.rig-warn { color: var(--warn); }
+.rig-buttons .ghost-btn.on { color: var(--accent-light); border-color: var(--accent); }
+.rig-legend { display: grid; gap: 3px; }
+.rig-legend-bar { display: block; height: 8px; border-radius: 4px; }
+.rig-legend-ends { display: flex; justify-content: space-between; font-size: 10px; color: var(--text-secondary); }
 .rig-slider { display: grid; grid-template-columns: 12px minmax(0, 1fr) 38px; align-items: center; gap: 8px; font-size: 11px; }
 .rig-slider input { width: 100%; accent-color: var(--accent); }
 .rig-slider .mono { text-align: right; }

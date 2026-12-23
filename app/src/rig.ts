@@ -67,7 +67,57 @@ interface BufferAttr {
 interface SkinnedMesh {
   isSkinnedMesh?: boolean;
   skeleton: { bones: Bone[]; boneInverses: Mat4[] };
-  geometry: { attributes: Record<string, BufferAttr | undefined> };
+  geometry: Geometry;
+  material: unknown;
+}
+interface Geometry {
+  attributes: Record<string, BufferAttr | undefined>;
+  setAttribute(name: string, attribute: unknown): void;
+  deleteAttribute(name: string): void;
+}
+/** The material the weight view draws with (built from the model's own material class). */
+interface HeatMaterial {
+  vertexColors: boolean;
+  metalness: number;
+  roughness: number;
+  color: { setRGB(r: number, g: number, b: number): void };
+  dispose(): void;
+}
+/** A colour attribute for the weight view. */
+interface ColorAttr {
+  needsUpdate: boolean;
+}
+/** One mesh while the weight view is on: what to put back when it goes off. */
+interface HeatMesh {
+  mesh: SkinnedMesh;
+  material: unknown;
+  color: BufferAttr | undefined;
+  heat: HeatMaterial;
+  colors: Float32Array;
+  attr: ColorAttr;
+}
+
+/**
+ * Weight colours, 0 to 1: dark blue (no weight), blue, cyan, green, yellow, red (full).
+ * Exported for the legend's CSS gradient to match.
+ */
+export const HEAT_STOPS: [number, number, number, number][] = [
+  [0, 0.08, 0.1, 0.32],
+  [0.05, 0.1, 0.3, 0.85],
+  [0.3, 0.1, 0.8, 0.9],
+  [0.5, 0.2, 0.85, 0.3],
+  [0.75, 0.95, 0.85, 0.15],
+  [1, 0.95, 0.15, 0.1],
+];
+function heatColor(w: number, out: Float32Array, at: number): void {
+  let i = 1;
+  while (i < HEAT_STOPS.length - 1 && w > HEAT_STOPS[i][0]) i++;
+  const [t0, r0, g0, b0] = HEAT_STOPS[i - 1];
+  const [t1, r1, g1, b1] = HEAT_STOPS[i];
+  const t = Math.max(0, Math.min(1, (w - t0) / (t1 - t0 || 1)));
+  out[at] = r0 + (r1 - r0) * t;
+  out[at + 1] = g0 + (g1 - g0) * t;
+  out[at + 2] = b0 + (b1 - b0) * t;
 }
 /**
  * Joint positions, test rotations and inverse bind matrices, by joint name: what Ctrl+Z
@@ -200,6 +250,13 @@ export class RigView {
   private weightsBtn = document.createElement("button");
   private weightsNote = document.createElement("span");
   private weightsHandler: (() => void) | null = null;
+  /** The skinned meshes of the loaded model (one per geometry). */
+  private meshes: SkinnedMesh[] = [];
+  /** Whether the weight view is wanted; it stays on across reloads (e.g. after Auto weights). */
+  private heatOn = false;
+  private heatMeshes: HeatMesh[] = [];
+  private heatBtn = document.createElement("button");
+  private legend = document.createElement("div");
   /** A slider drag in progress (one undo step per drag, not per tick). */
   private sliding = false;
   /** Called just before every edit (move, turn, reset) with the state to go back to; main.ts keeps the undo history. */
@@ -288,6 +345,7 @@ export class RigView {
 
   /** Read the skeleton of a newly loaded model (null scene = nothing to read). */
   attach(scene: RigScene | null): void {
+    this.heatMeshes = []; // the old model and its materials are gone
     this.scene = scene;
     this.joints = [];
     this.selected = -1;
@@ -305,12 +363,14 @@ export class RigView {
       seen.add(mesh.geometry);
       meshes.push(mesh);
     });
+    this.meshes = meshes;
     if (meshes.length) {
       this.readJoints(meshes);
       this.readInverses(meshes);
     }
     this.select(this.joints.length ? 0 : -1);
     if (!this.hasRig) this.setOpen(false);
+    else if (this.heatOn && this.open) this.applyHeat();
   }
 
   /** Show or hide the skeleton and its panel. Closing puts the model back in its original pose. */
@@ -319,8 +379,87 @@ export class RigView {
     this.svg.classList.toggle("hidden", !this.open);
     this.panel.classList.toggle("hidden", !this.open);
     cancelAnimationFrame(this.frame);
-    if (this.open) this.draw();
-    else this.resetPose();
+    if (this.open) {
+      this.draw();
+      if (this.heatOn) this.applyHeat();
+    } else {
+      this.resetPose();
+      this.removeHeat(); // the model's own look outside the Rig view
+    }
+  }
+
+  // ---- weight view ----
+
+  /** Colour the model by the selected joint's weights (true), or show its own materials (false). */
+  setWeightView(on: boolean): void {
+    this.heatOn = on;
+    this.heatBtn.classList.toggle("on", on);
+    this.heatBtn.setAttribute("aria-pressed", String(on));
+    this.heatBtn.textContent = on ? "Hide weights" : "Show weights";
+    this.legend.classList.toggle("hidden", !on);
+    if (on && this.open) this.applyHeat();
+    else this.removeHeat();
+  }
+
+  /**
+   * Swap each skinned mesh's material for a plain one that draws per-vertex colours, and give its
+   * geometry a colour attribute. Classes come from the model's own objects (model-viewer's three.js).
+   * Being a skinned mesh still, it bends with the test pose.
+   */
+  private applyHeat(): void {
+    if (!this.heatMeshes.length) {
+      for (const mesh of this.meshes) {
+        const attrs = mesh.geometry.attributes;
+        const source = attrs.skinWeight as (BufferAttr & { isInterleavedBufferAttribute?: boolean }) | undefined;
+        const plain = [attrs.skinWeight, attrs.position, attrs.skinIndex].find(
+          (a) => a && !(a as { isInterleavedBufferAttribute?: boolean }).isInterleavedBufferAttribute,
+        );
+        if (!source || !plain) continue;
+        const AttrCtor = plain.constructor as new (array: Float32Array, itemSize: number) => ColorAttr;
+        const MatCtor = (mesh.material as object).constructor as new () => HeatMaterial;
+        const colors = new Float32Array(source.count * 3);
+        const attr = new AttrCtor(colors, 3);
+        const heat = new MatCtor();
+        heat.vertexColors = true;
+        heat.color.setRGB(1, 1, 1);
+        heat.metalness = 0;
+        heat.roughness = 0.75;
+        this.heatMeshes.push({ mesh, material: mesh.material, color: attrs.color, heat, colors, attr });
+        mesh.geometry.setAttribute("color", attr);
+        mesh.material = heat;
+      }
+    }
+    this.paintHeat();
+  }
+
+  /** Fill the colours from the selected joint's weight on each vertex. */
+  private paintHeat(): void {
+    if (!this.heatMeshes.length) return;
+    const bone = this.joints[this.selected]?.bone;
+    for (const { mesh, colors, attr } of this.heatMeshes) {
+      const index = bone ? mesh.skeleton.bones.indexOf(bone) : -1;
+      const { skinIndex, skinWeight } = mesh.geometry.attributes;
+      if (!skinIndex || !skinWeight) continue;
+      for (let v = 0; v < skinWeight.count; v++) {
+        let w = 0;
+        for (let c = 0; c < 4; c++) if (skinIndex.getComponent(v, c) === index) w += skinWeight.getComponent(v, c);
+        heatColor(w, colors, v * 3);
+      }
+      attr.needsUpdate = true;
+    }
+    this.scene?.queueRender();
+  }
+
+  /** Put the model's own materials (and any colour attribute it had) back. */
+  private removeHeat(): void {
+    for (const { mesh, material, color, heat } of this.heatMeshes) {
+      mesh.material = material;
+      if (color) mesh.geometry.setAttribute("color", color);
+      else mesh.geometry.deleteAttribute("color");
+      heat.dispose();
+    }
+    if (this.heatMeshes.length) this.scene?.queueRender();
+    this.heatMeshes = [];
   }
 
   // ---- reading the skeleton ----
@@ -466,15 +605,29 @@ export class RigView {
     this.weightsNote.className = "rig-detail";
     const weightButtons = document.createElement("div");
     weightButtons.className = "rig-buttons";
-    weightButtons.append(button(this.weightsBtn, "Auto weights", () => this.weightsHandler?.()));
+    weightButtons.append(
+      button(this.heatBtn, "Show weights", () => this.setWeightView(!this.heatOn)),
+      button(this.weightsBtn, "Auto weights", () => this.weightsHandler?.()),
+    );
+    this.heatBtn.setAttribute("aria-pressed", "false");
+    this.heatBtn.title = "Colour the model by how much the selected joint moves each part: blue none, red full";
     this.weightsBtn.classList.add("hidden");
+    // Legend: the same colours as heatColor().
+    this.legend.className = "rig-legend hidden";
+    const bar = document.createElement("span");
+    bar.className = "rig-legend-bar";
+    bar.style.background = `linear-gradient(to right, ${HEAT_STOPS.map(([t, r, g, b]) => `rgb(${Math.round(r * 255)}, ${Math.round(g * 255)}, ${Math.round(b * 255)}) ${t * 100}%`).join(", ")})`;
+    const ends = document.createElement("span");
+    ends.className = "rig-legend-ends";
+    ends.innerHTML = "<span>none</span><span>selected joint's weight</span><span>full</span>";
+    this.legend.append(bar, ends);
     const undoNote = document.createElement("span");
     undoNote.className = "rig-detail";
     undoNote.textContent = "Ctrl+Z undoes the last change.";
     this.panel.append(
       this.tree, this.title, this.detail, ...rows, buttons, note,
       moveHead, moveNote, this.moved, moveButtons,
-      weightsHead, this.weightsNote, weightButtons, undoNote,
+      weightsHead, this.weightsNote, weightButtons, this.legend, undoNote,
     );
   }
 
@@ -486,6 +639,7 @@ export class RigView {
     });
     const joint = this.joints[index];
     // Scroll the tree only; scrollIntoView could also shift the page.
+    if (this.heatMeshes.length) this.paintHeat();
     if (joint && this.open) {
       const top = joint.row.offsetTop - this.tree.offsetTop;
       const visible = top >= this.tree.scrollTop && top + joint.row.offsetHeight <= this.tree.scrollTop + this.tree.clientHeight;
