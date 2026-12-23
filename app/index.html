@@ -149,6 +149,14 @@
             </div>
           </div>
 
+          <!-- Camera views: Free orbits; Top / Front / Side look along Y / Z / X and lock rotation. -->
+          <div id="view-seg" class="seg glass viewer-views" role="radiogroup" aria-label="Camera view">
+            <button data-view="free" class="seg-opt on" role="radio" aria-checked="true" title="Orbit freely">Free</button>
+            <button data-view="top" class="seg-opt" role="radio" aria-checked="false" title="Top down, along the Y axis">Top · Y</button>
+            <button data-view="front" class="seg-opt" role="radio" aria-checked="false" title="Front, along the Z axis">Front · Z</button>
+            <button data-view="side" class="seg-opt" role="radio" aria-checked="false" title="Side, along the X axis">Side · X</button>
+          </div>
+
           <!-- Rig view: joint tree + test rotation (rig.ts fills it). -->
           <div id="rig-panel" class="rig-panel glass hidden" aria-label="Rig"></div>
 

@@ -90,6 +90,18 @@ interface ModelViewerEl extends HTMLElement {
 
 const DEFAULT_ORBIT = "0deg 75deg 105%";
 
+/**
+ * Camera views. "free" orbits as usual; the others look straight along one
+ * axis (glTF: +Y up, +Z front) and lock rotation there, so a joint handle
+ * dragged in them moves only in that plane. Zoom and pan still work.
+ */
+export type ViewPreset = "free" | "top" | "front" | "side";
+const PRESET_ORBITS: Record<Exclude<ViewPreset, "free">, string> = {
+  top: "0deg 0deg auto", // looking down the Y axis
+  front: "0deg 90deg auto", // looking along the Z axis
+  side: "90deg 90deg auto", // looking along the X axis, from +X
+};
+
 /** Clay look: mid warm grey (lighter clips to near-white under the neutral environment), rough, non-metallic. */
 const CLAY_COLOR: RGBA = [0.42, 0.42, 0.4, 1];
 const CLAY_ROUGHNESS = 0.9;
@@ -186,6 +198,8 @@ export class Viewer {
   private wireStyle: WireStyle = "overlay";
   /** Model materials switched to wireframe by the "textured" style. */
   private wiredMaterials: ThreeMaterial[] = [];
+  /** Which camera view is on; it stays across model loads. */
+  private view: ViewPreset = "free";
 
   /** Called after each model load, once shading is applied (used by the rig view). */
   onModel: (() => void) | null = null;
@@ -249,8 +263,34 @@ export class Viewer {
     this.el.src = "";
   }
 
+  /** The camera view in use. */
+  get viewPreset(): ViewPreset {
+    return this.view;
+  }
+
+  /** Switch to a camera view; Free keeps the current angle and lets it orbit again. */
+  setView(view: ViewPreset): void {
+    this.view = view;
+    this.applyViewLimits();
+    if (view !== "free") {
+      this.el.cameraOrbit = PRESET_ORBITS[view];
+      this.el.resetTurntableRotation(0);
+    }
+  }
+
+  /** Lock rotation to the current axis view (min = max orbit), or lift the lock for Free. */
+  private applyViewLimits(): void {
+    if (this.view === "free") {
+      this.el.removeAttribute("min-camera-orbit");
+      this.el.removeAttribute("max-camera-orbit");
+    } else {
+      this.el.setAttribute("min-camera-orbit", PRESET_ORBITS[this.view]);
+      this.el.setAttribute("max-camera-orbit", PRESET_ORBITS[this.view]);
+    }
+  }
+
   resetView(): void {
-    this.el.cameraOrbit = DEFAULT_ORBIT;
+    this.el.cameraOrbit = this.view === "free" ? DEFAULT_ORBIT : PRESET_ORBITS[this.view];
     this.el.cameraTarget = "auto auto auto";
     this.el.fieldOfView = "auto";
     this.el.resetTurntableRotation(0);
@@ -458,6 +498,9 @@ export class Viewer {
     const wasWire = this.wire;
     try {
       if (options.clay !== wasClay) this.setClay(options.clay);
+      // An axis view locks the orbit, which would pin every sheet view to it.
+      this.el.removeAttribute("min-camera-orbit");
+      this.el.removeAttribute("max-camera-orbit");
       if (wasWire) this.setWireframe(false); // sheets show the surface only
       const tiles: ImageBitmap[] = [];
       for (const view of SHEET_VIEWS) {
@@ -478,6 +521,7 @@ export class Viewer {
     } finally {
       if (this.clay !== wasClay) this.setClay(wasClay);
       if (wasWire) this.setWireframe(true);
+      this.applyViewLimits();
       this.el.cameraOrbit = camera.orbit;
       this.el.cameraTarget = camera.target;
       this.el.fieldOfView = camera.fov;

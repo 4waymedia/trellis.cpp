@@ -19,7 +19,7 @@ import { initTitlebar } from "./titlebar";
 import { all, clear as clearStore, del as removeRecord, get as getRecord, isEphemeral, newId, put } from "./store";
 import { isTauri, listen, revealInOutput, saveBytes, saveToOutputDir, writeHandoffFolder } from "./tauri";
 import { DEFAULT_PARAMS, formatFaces, randomSeed, type GenParams, type GenRecord } from "./types";
-import { Viewer } from "./viewer";
+import { Viewer, type ViewPreset } from "./viewer";
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 
@@ -640,6 +640,21 @@ viewer.onModel = () => {
     : "This model has no skeleton";
   setRigOpen(wasOpen);
 };
+
+/** Camera view (Free | Top | Front | Side); see Viewer.setView. */
+const viewSeg = $("view-seg");
+viewSeg.querySelectorAll<HTMLButtonElement>("[data-view]").forEach((b) =>
+  b.addEventListener("click", () => {
+    viewer.setView(b.dataset.view as ViewPreset);
+    // The floor grid is a fixed perspective drawing; seen from above it makes the model look tilted.
+    viewerPanel.classList.toggle("view-top", b.dataset.view === "top");
+    viewSeg.querySelectorAll<HTMLButtonElement>("[data-view]").forEach((o) => {
+      const on = o === b;
+      o.classList.toggle("on", on);
+      o.setAttribute("aria-checked", String(on));
+    });
+  }),
+);
 
 type Shade = "textured" | "clay" | "wireframe" | "colorwire";
 

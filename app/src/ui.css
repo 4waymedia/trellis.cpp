@@ -513,6 +513,9 @@ line.rig-axis:hover, circle.rig-axis:hover { stroke-width: 5; }
 .rig-buttons .ghost-btn { flex: 1; padding: 0; }
 .rig-buttons .ghost-btn:disabled { opacity: 0.4; cursor: not-allowed; }
 .glass-btn.on { color: var(--accent-light); border-color: var(--accent); }
+/* Camera views, top center of the viewer. */
+.viewer-panel.view-top .viewer-floor { display: none; }
+.viewer-views { position: absolute; top: 16px; left: 50%; transform: translateX(-50%); }
 .viewer-toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .viewer-bottom {
   position: absolute; left: 16px; right: 16px; bottom: 16px;
