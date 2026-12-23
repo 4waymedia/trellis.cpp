@@ -25,8 +25,13 @@ export interface HumanoidOptions {
   spine: number;
   /** Neck bones, 1-2. */
   neck: number;
-  fingers: "none" | "mitten" | "full";
-  toes: boolean;
+  /** Fingers per hand besides the thumb, 0-4 (e.g. 3 for a three-fingered reaper). */
+  fingers: number;
+  thumb: boolean;
+  /** Bones in each finger and the thumb, 1-3. */
+  fingerBones: number;
+  /** Toes per foot, 0-5. 1 = one bone for the front of the foot; 2-5 = separate toes under it. */
+  toes: number;
   /** Tail bones, 0 = none. */
   tail: number;
   /** A bone in the right hand for a held prop (staff, weapon). */
@@ -85,7 +90,7 @@ export const RIG_KINDS: { value: RigKind; label: string }[] = [
 export function defaultOptions(kind: RigKind): RigOptions {
   switch (kind) {
     case "humanoid":
-      return { kind, naming: "ue5", body: "realistic", arms: "a", spine: 3, neck: 1, fingers: "none", toes: true, tail: 0, prop: false };
+      return { kind, naming: "ue5", body: "realistic", arms: "a", spine: 3, neck: 1, fingers: 0, thumb: false, fingerBones: 3, toes: 1, tail: 0, prop: false };
     case "quadruped":
       return { kind, naming: "ue5", spine: 3, neck: 2, tail: 4, toes: true };
     case "chain":
@@ -141,6 +146,10 @@ const BODY = {
 
 const FINGERS = ["thumb", "index", "middle", "ring", "pinky"] as const;
 type Finger = (typeof FINGERS)[number];
+/** Which fingers a hand with 1-4 fingers gets, from the index finger outwards. */
+const HAND_FINGERS: Finger[] = ["index", "middle", "ring", "pinky"];
+/** Toe names, big toe first (UE5 follows MetaHuman: bigtoe_01_l, indextoe_01_l, ...). */
+const TOES = ["bigtoe", "indextoe", "middletoe", "ringtoe", "littletoe"] as const;
 
 /** Bone names for each naming scheme; `side` is "l" or "r". */
 function humanoidName(naming: HumanoidNaming, part: string, side = "", n = 0): string {
@@ -151,7 +160,7 @@ function humanoidName(naming: HumanoidNaming, part: string, side = "", n = 0): s
       clavicle: "clavicle", upperarm: "upperarm", lowerarm: "lowerarm", hand: "hand",
       thigh: "thigh", calf: "calf", foot: "foot", ball: "ball", tail: `tail_${pad2(n)}`, prop: "prop",
     };
-    const base = FINGERS.includes(part as Finger) ? `${part}_${pad2(n)}` : ue[part];
+    const base = FINGERS.includes(part as Finger) || TOES.includes(part as (typeof TOES)[number]) ? `${part}_${pad2(n)}` : ue[part];
     return side ? `${base}_${side}` : base;
   }
   const Side = side ? (L ? "Left" : "Right") : "";
@@ -161,6 +170,7 @@ function humanoidName(naming: HumanoidNaming, part: string, side = "", n = 0): s
       clavicle: "Shoulder", upperarm: "Arm", lowerarm: "ForeArm", hand: "Hand",
       thigh: "UpLeg", calf: "Leg", foot: "Foot", ball: "ToeBase", tail: `Tail${n}`, prop: "HandProp",
     };
+    if (part === "toe") return `mixamorig:${Side}Toe${n}`;
     const base = FINGERS.includes(part as Finger) ? `Hand${part[0].toUpperCase()}${part.slice(1)}${n}` : mx[part];
     return `mixamorig:${Side}${base}`;
   }
@@ -169,6 +179,7 @@ function humanoidName(naming: HumanoidNaming, part: string, side = "", n = 0): s
     clavicle: "Shoulder", upperarm: "UpperArm", lowerarm: "LowerArm", hand: "Hand",
     thigh: "UpperLeg", calf: "LowerLeg", foot: "Foot", ball: "Toes", tail: `Tail${n}`, prop: "HandProp",
   };
+  if (part === "toe") return `${Side}Toe${n}`;
   const base = FINGERS.includes(part as Finger) ? `${part[0].toUpperCase()}${part.slice(1)}${n}` : simple[part];
   return `${Side}${base}`;
 }
@@ -182,6 +193,9 @@ function humanoid(o: HumanoidOptions, box: Box, size: V3): RigJoint[] {
   const name = (part: string, side = "", n = 0) => humanoidName(o.naming, part, side, n);
   const spineCount = clampInt(o.spine, 2, 5);
   const neckCount = clampInt(o.neck, 1, 2);
+  const fingerCount = clampInt(o.fingers, 0, 4);
+  const fingerBones = clampInt(o.fingerBones, 1, 3);
+  const toeCount = clampInt(o.toes, 0, 5);
   const r = new Builder();
 
   // UE5's mannequin has a root bone on the ground for root motion; Mixamo and Simple start at the hips.
@@ -222,15 +236,14 @@ function humanoid(o: HumanoidOptions, box: Box, size: V3): RigJoint[] {
         p = step(p);
       }
     };
-    if (o.fingers !== "none") {
+    if (o.thumb) {
       const thumbStep = (p: V3): V3 => [p[0] + d[0] * 0.6 * b.finger * H, p[1] + d[1] * 0.6 * b.finger * H, p[2] + 0.8 * b.finger * H];
-      fingerChain("thumb", o.fingers === "full" ? 3 : 2, along(hand, 0.012, 0.025), thumbStep);
-      const fan: [Finger, number][] = o.fingers === "full"
-        ? [["index", 0.018], ["middle", 0.006], ["ring", -0.006], ["pinky", -0.018]]
-        : [["index", 0]]; // mitten: one bone chain for all four fingers
-      for (const [finger, z] of fan) {
-        fingerChain(finger, o.fingers === "full" ? 3 : 2, along(hand, b.hand, z), (p) => along(p, b.finger));
-      }
+      fingerChain("thumb", fingerBones, along(hand, 0.012, 0.025), thumbStep);
+    }
+    // Fingers spread evenly across the palm (Z), index finger in front.
+    for (let f = 0; f < fingerCount; f++) {
+      const z = fingerCount === 1 ? 0 : 0.018 - (0.036 * f) / (fingerCount - 1);
+      fingerChain(HAND_FINGERS[f], fingerBones, along(hand, b.hand, z), (p) => along(p, b.finger));
     }
     if (o.prop && side === "r") r.add(name("prop", side), handIdx, along(hand, b.hand * 0.6, 0.01));
 
@@ -238,7 +251,16 @@ function humanoid(o: HumanoidOptions, box: Box, size: V3): RigJoint[] {
     const thigh = r.add(name("thigh", side), pelvis, at(s * b.legX, b.hips - 0.03));
     const calf = r.add(name("calf", side), thigh, at(s * b.legX, b.knee, 0.01));
     const foot = r.add(name("foot", side), calf, at(s * b.legX, b.ankle, -0.01));
-    if (o.toes) r.add(name("ball", side), foot, at(s * b.legX, 0.015, o.body === "chibi" ? 0.06 : 0.07));
+    if (toeCount >= 1) {
+      const ballZ = o.body === "chibi" ? 0.06 : 0.07;
+      const ball = r.add(name("ball", side), foot, at(s * b.legX, 0.015, ballZ));
+      // Separate toes spread across the foot, big toe on the inside (towards the body's centre).
+      for (let t = 0; toeCount >= 2 && t < toeCount; t++) {
+        const inward = 0.02 - (0.04 * t) / (toeCount - 1);
+        const part = o.naming === "ue5" ? TOES[t] : "toe";
+        r.add(name(part, side, o.naming === "ue5" ? 1 : t + 1), ball, at(s * (b.legX - inward), 0.01, ballZ + 0.03));
+      }
+    }
   }
 
   // Tail: from the pelvis backwards (-Z) and slightly down.

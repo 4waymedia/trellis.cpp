@@ -148,12 +148,14 @@ export class RigCreator {
           ], h.arms, hs("arms")),
           segField("Spine bones", nums([2, 3, 4, 5]), h.spine, hs("spine")),
           segField("Neck bones", nums([1, 2]), h.neck, hs("neck")),
-          segField("Fingers", [
-            { value: "none", label: "None" },
-            { value: "mitten", label: "Mitten", title: "Thumb + one chain for all fingers" },
-            { value: "full", label: "Full", title: "Five fingers, three bones each" },
-          ], h.fingers, hs("fingers")),
-          segField("Toes", onOff, h.toes, hs("toes")),
+          segField("Fingers (besides the thumb)", nums([0, 1, 2, 3, 4]), h.fingers, hs("fingers")),
+          segField("Thumb", onOff, h.thumb, hs("thumb")),
+          segField("Bones per finger", nums([1, 2, 3]), h.fingerBones, hs("fingerBones")),
+          segField("Toes", [
+            { value: 0, label: "0" },
+            { value: 1, label: "1", title: "One bone for the front of the foot" },
+            ...nums([2, 3, 4, 5]),
+          ], h.toes, hs("toes")),
           segField("Tail bones", nums([0, 2, 3, 4, 6, 8]), h.tail, hs("tail")),
           segField("Prop bone (right hand)", onOff, h.prop, hs("prop")),
         );
