@@ -5,11 +5,12 @@
 //   trellis-rig add  <model.glb> --kind humanoid [options] [-o out.glb] [--overwrite] [--json]
 //   trellis-rig move <model.glb> --joint hand_l (--by x,y,z | --to x,y,z) [--alone]
 //                    (-o out.glb | --in-place) [--overwrite] [--json]
+//   trellis-rig weights <model.glb> (-o out.glb | --in-place) [--overwrite] [--json]
 //
 // Exit codes: 0 done, 1 the command failed (message on stderr), 2 bad usage.
 
 import { parseArgs } from "node:util";
-import { add, info, move, parseVec, templates } from "./commands";
+import { add, info, move, parseVec, templates, weights } from "./commands";
 import { OPTION_SPECS, flagOf } from "./options";
 
 const USAGE = `trellis-rig: add, inspect and fit skeletons in GLB files
@@ -27,6 +28,10 @@ Commands
       --alone               Leave its children where they are (default: they move along)
       -o, --output <file>   Write here, or
       --in-place            update the input file
+  weights <model.glb>       Weight every vertex from the skeleton as it stands
+                            (nearest bones share it); replaces the current weights
+      --method <m>          geodesic (default: measured through the body) | distance
+      -o, --output <file> | --in-place
 
 Common
   --overwrite               Replace an existing output file
@@ -43,6 +48,7 @@ Examples
   trellis-rig add reaper.glb --kind humanoid --body chibi --hand fingers --fingers 3 --foot shoe
   trellis-rig info reaper_rig.glb
   trellis-rig move reaper_rig.glb --joint hand_l --by 0,-0.04,0 --in-place
+  trellis-rig weights reaper_rig.glb --in-place
 `;
 
 class UsageError extends Error {}
@@ -64,6 +70,7 @@ function main(argv: string[]): number {
       alone: { type: "boolean" },
       "in-place": { type: "boolean" },
       json: { type: "boolean" },
+      method: { type: "string" },
       help: { type: "boolean", short: "h" },
     },
   });
@@ -129,8 +136,17 @@ function main(argv: string[]): number {
       print(r, () => `wrote ${r.output}\n${r.joint}: [${r.from.join(", ")}] -> [${r.to.join(", ")}] (${r.moved.length} joints moved)`);
       return 0;
     }
+    case "weights": {
+      const r = weights({ input: needFile(), method: values.method, output: values.output, inPlace: values["in-place"], overwrite: values.overwrite });
+      print(r, () =>
+        `wrote ${r.output}\nweighted ${r.vertices} vertices across ${r.joints.length} joints` +
+        (r.skipped.length ? ` (left out: ${r.skipped.join(", ")})` : "") +
+        (r.unweighted.length ? `\nno vertices: ${r.unweighted.join(", ")}` : ""),
+      );
+      return 0;
+    }
     default:
-      throw new UsageError(`unknown command "${command}" (templates, info, add, move)`);
+      throw new UsageError(`unknown command "${command}" (templates, info, add, move, weights)`);
   }
 }
 

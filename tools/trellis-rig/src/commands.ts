@@ -4,7 +4,7 @@
 
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, dirname, extname, join, resolve } from "node:path";
-import { addSkeleton, moveJoint, readRig, type RigInfo } from "../../../app/src/rig-glb";
+import { addSkeleton, autoWeights, moveJoint, readRig, type RigInfo } from "../../../app/src/rig-glb";
 import { buildRig, defaultOptions } from "../../../app/src/rig-templates";
 import { KINDS, OPTION_SPECS, flagOf, parseRigOptions } from "./options";
 
@@ -111,6 +111,36 @@ export function move(a: MoveArgs) {
   const r = moveJoint(readGlbFile(a.input), a.joint, a.by ? { by: a.by } : { to: a.to! }, a.children !== false);
   writeFileSync(out, r.glb);
   return { output: out, joint: a.joint, from: r3(r.from), to: r3(r.to), moved: r.moved };
+}
+
+export interface WeightsArgs {
+  input: string;
+  /** "geodesic" (default: measured through the body) or "distance" (straight line). */
+  method?: string;
+  output?: string;
+  inPlace?: boolean;
+  overwrite?: boolean;
+}
+
+/**
+ * Weight every vertex from the skeleton as it stands (rig-glb.ts autoWeights): each vertex is shared
+ * among its nearest bones. Run it after the joints are fitted; it replaces the current weights.
+ */
+export function weights(a: WeightsArgs) {
+  const out = outputPath(a.input, a.output, undefined, !!a.inPlace, !!a.overwrite);
+  const method = a.method ?? "geodesic";
+  if (method !== "geodesic" && method !== "distance") throw new Error("method must be geodesic or distance");
+  const r = autoWeights(readGlbFile(a.input), method);
+  writeFileSync(out, r.glb);
+  return {
+    output: out,
+    method,
+    vertices: r.vertices,
+    joints: r.joints.filter((j) => j.vertices > 0),
+    unweighted: r.joints.filter((j) => j.vertices === 0).map((j) => j.name),
+    skipped: r.skipped,
+    note: "Joints in `unweighted` move no vertices: usually they sit outside the mesh (move them in, then run weights again) or are end bones.",
+  };
 }
 
 /** "x,y,z" → three numbers. */

@@ -556,3 +556,461 @@ export function skinMatrices(glb: Uint8Array): number[][][] {
     return skin.joints.map((node, i) => mul(worlds[node], ibms[i] ?? IDENTITY));
   });
 }
+
+// ---- automatic weights ----
+
+export interface WeightsResult {
+  glb: Uint8Array;
+  /** Vertices given new weights. */
+  vertices: number;
+  /** Vertices each joint now moves (same order as the skin). */
+  joints: { name: string; vertices: number }[];
+  /** Joints left out because they shouldn't bend the mesh (the floor root, prop bones). */
+  skipped: string[];
+}
+
+interface Segment {
+  joint: number;
+  a: number[];
+  b: number[];
+}
+
+/** Voxels along the model's longest side, for geodesic weights (~1 cm on a 1 m model). */
+const VOXELS = 112;
+
+/**
+ * Geodesic distance from every joint, through the model's voxels.
+ *
+ * 1. Mark the voxels the triangles pass through (the surface), then flood the empty
+ *    space from outside; whatever the flood can't reach is inside. Surface and inside
+ *    voxels are "body"; an open mesh (cloth) is just its surface shell.
+ * 2. For each joint, start at the body voxels its segments pass through (or, for a
+ *    segment that lies outside the body, the body voxel nearest to it) and spread
+ *    to neighbouring body voxels (26 directions), one step at a time. Each voxel keeps
+ *    its 4 nearest joints; a spread stops where it can't beat a voxel's 4th, which
+ *    keeps it fast.
+ *
+ * @returns for a point, its voxel's nearest joints and their distances (in voxel steps,
+ *          plus 1 so a joint at distance 0 still divides), or [] outside the grid.
+ */
+function geodesicField(points: number[][], triangles: number[][][], segments: Segment[], jointCount: number): (p: number[]) => [number, number][] {
+  const min = [Infinity, Infinity, Infinity];
+  const max = [-Infinity, -Infinity, -Infinity];
+  for (const p of points) for (let k = 0; k < 3; k++) {
+    min[k] = Math.min(min[k], p[k]);
+    max[k] = Math.max(max[k], p[k]);
+  }
+  const h = Math.max(max[0] - min[0], max[1] - min[1], max[2] - min[2]) / VOXELS || 1;
+  const pad = 2;
+  const o = min.map((v) => v - pad * h);
+  const [nx, ny, nz] = [0, 1, 2].map((k) => Math.ceil((max[k] - min[k]) / h) + 2 * pad + 1);
+  const total = nx * ny * nz;
+  const cell = (x: number, y: number, z: number) => x + nx * (y + ny * z);
+  const voxelOf = (p: number[]) => {
+    const x = Math.floor((p[0] - o[0]) / h), y = Math.floor((p[1] - o[1]) / h), z = Math.floor((p[2] - o[2]) / h);
+    return x < 0 || y < 0 || z < 0 || x >= nx || y >= ny || z >= nz ? -1 : cell(x, y, z);
+  };
+
+  // 1. Surface, then outside, then body = not outside.
+  const SURFACE = 1, OUTSIDE = 2;
+  const grid = new Uint8Array(total);
+  for (const [a, b, c] of triangles) {
+    const edge = Math.max(Math.hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2]), Math.hypot(c[0] - a[0], c[1] - a[1], c[2] - a[2]), Math.hypot(c[0] - b[0], c[1] - b[1], c[2] - b[2]));
+    const n = Math.max(1, Math.ceil(edge / (0.5 * h)));
+    for (let i = 0; i <= n; i++) for (let j = 0; j <= n - i; j++) {
+      const u = i / n, v = j / n, w = 1 - u - v;
+      const v0 = voxelOf([a[0] * w + b[0] * u + c[0] * v, a[1] * w + b[1] * u + c[1] * v, a[2] * w + b[2] * u + c[2] * v]);
+      if (v0 >= 0) grid[v0] = SURFACE;
+    }
+  }
+  const queue = new Int32Array(total);
+  let head = 0, tail = 0;
+  queue[tail++] = 0;
+  grid[0] = OUTSIDE;
+  const NX = [1, -1, nx, -nx, nx * ny, -nx * ny];
+  while (head < tail) {
+    const c = queue[head++];
+    const x = c % nx, y = Math.floor(c / nx) % ny, z = Math.floor(c / (nx * ny));
+    for (let k = 0; k < 6; k++) {
+      if ((k === 0 && x === nx - 1) || (k === 1 && x === 0) || (k === 2 && y === ny - 1) || (k === 3 && y === 0) || (k === 4 && z === nz - 1) || (k === 5 && z === 0)) continue;
+      const m = c + NX[k];
+      if (grid[m] === 0) {
+        grid[m] = OUTSIDE;
+        queue[tail++] = m;
+      }
+    }
+  }
+  const body = (c: number) => c >= 0 && grid[c] !== OUTSIDE;
+  const bodyCells: number[] = [];
+  for (let c = 0; c < total; c++) if (grid[c] !== OUTSIDE) bodyCells.push(c);
+
+  // 2. Spread each joint's distance through the body, keeping the 4 nearest joints per voxel.
+  const K = 4;
+  const bestD = new Uint16Array(total * K).fill(0xffff);
+  const bestJ = new Uint16Array(total * K);
+  const dist = new Uint16Array(total).fill(0xffff);
+  // 26 neighbours with their step lengths in tenths of a voxel (face 10, edge 14, corner 17), so
+  // distances follow the shape instead of counting every step the same.
+  const offsets: number[] = [];
+  const costs: number[] = [];
+  for (let dz = -1; dz <= 1; dz++) for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+    if (!(dx || dy || dz)) continue;
+    offsets.push(dx, dy, dz);
+    costs.push([0, 10, 14, 17][Math.abs(dx) + Math.abs(dy) + Math.abs(dz)]);
+  }
+  const offer = (c: number, j: number, d: number): boolean => {
+    const at = c * K;
+    if (d >= bestD[at + K - 1]) return false;
+    // A joint already listed for this voxel only moves up if this path is shorter.
+    for (let k = 0; k < K; k++) {
+      if (bestD[at + k] === 0xffff) break;
+      if (bestJ[at + k] === j) {
+        if (bestD[at + k] <= d) return false;
+        for (let m = k; m < K - 1; m++) {
+          bestD[at + m] = bestD[at + m + 1];
+          bestJ[at + m] = bestJ[at + m + 1];
+        }
+        bestD[at + K - 1] = 0xffff;
+        break;
+      }
+    }
+    let k = K - 1;
+    while (k > 0 && bestD[at + k - 1] > d) {
+      bestD[at + k] = bestD[at + k - 1];
+      bestJ[at + k] = bestJ[at + k - 1];
+      k--;
+    }
+    bestD[at + k] = d;
+    bestJ[at + k] = j;
+    return true;
+  };
+  const byJoint = new Map<number, Segment[]>();
+  for (const s of segments) byJoint.set(s.joint, [...(byJoint.get(s.joint) ?? []), s]);
+  for (let j = 0; j < jointCount; j++) {
+    const segs = byJoint.get(j);
+    if (!segs) continue;
+    // Seeds: body voxels along the segments; for a segment outside the body, the nearest body voxel.
+    const seeds = new Set<number>();
+    for (const { a, b } of segs) {
+      const len = Math.hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2]);
+      const steps = Math.max(1, Math.ceil(len / (0.5 * h)));
+      let any = false;
+      for (let t = 0; t <= steps; t++) {
+        const c = voxelOf([a[0] + ((b[0] - a[0]) * t) / steps, a[1] + ((b[1] - a[1]) * t) / steps, a[2] + ((b[2] - a[2]) * t) / steps]);
+        if (body(c)) {
+          seeds.add(c);
+          any = true;
+        }
+      }
+      if (!any && bodyCells.length) {
+        let nearest = bodyCells[0], bestD2 = Infinity;
+        for (const c of bodyCells) {
+          const cx = o[0] + ((c % nx) + 0.5) * h, cy = o[1] + ((Math.floor(c / nx) % ny) + 0.5) * h, cz = o[2] + (Math.floor(c / (nx * ny)) + 0.5) * h;
+          const d = segmentDistance([cx, cy, cz], a, b);
+          if (d < bestD2) {
+            bestD2 = d;
+            nearest = c;
+          }
+        }
+        seeds.add(nearest);
+      }
+    }
+    // Shortest paths through the body (Dijkstra with buckets: every step costs 10, 14 or 17).
+    const touched: number[] = [];
+    const buckets: number[][] = [];
+    for (const c of seeds) {
+      if (offer(c, j, 0)) {
+        dist[c] = 0;
+        touched.push(c);
+        (buckets[0] ??= []).push(c);
+      }
+    }
+    for (let d0 = 0; d0 < buckets.length; d0++) {
+      const bucket = buckets[d0];
+      if (!bucket) continue;
+      for (let q = 0; q < bucket.length; q++) {
+        const c = bucket[q];
+        if (dist[c] !== d0) continue; // already reached by a shorter path
+        const x = c % nx, y = Math.floor(c / nx) % ny, z = Math.floor(c / (nx * ny));
+        for (let k = 0, s = 0; k < offsets.length; k += 3, s++) {
+          const X = x + offsets[k], Y = y + offsets[k + 1], Z = z + offsets[k + 2];
+          if (X < 0 || Y < 0 || Z < 0 || X >= nx || Y >= ny || Z >= nz) continue;
+          const m = cell(X, Y, Z);
+          const d = d0 + costs[s];
+          if (grid[m] === OUTSIDE || dist[m] <= d || d >= 0xffff) continue;
+          if (dist[m] === 0xffff) touched.push(m);
+          dist[m] = d;
+          if (offer(m, j, d)) (buckets[d] ??= []).push(m);
+        }
+      }
+      buckets[d0] = undefined as unknown as number[];
+    }
+    for (const c of touched) dist[c] = 0xffff;
+  }
+
+  return (p: number[]) => {
+    let c = voxelOf(p);
+    if (!body(c) || bestD[c * K] === 0xffff) {
+      // A vertex whose own voxel isn't body (rounding at the surface): use the closest body neighbour.
+      const x = Math.floor((p[0] - o[0]) / h), y = Math.floor((p[1] - o[1]) / h), z = Math.floor((p[2] - o[2]) / h);
+      c = -1;
+      for (let k = 0; k < offsets.length && c < 0; k += 3) {
+        const m = cell(x + offsets[k], y + offsets[k + 1], z + offsets[k + 2]);
+        if (m >= 0 && m < total && body(m) && bestD[m * K] !== 0xffff) c = m;
+      }
+      if (c < 0) return [];
+    }
+    const out: [number, number][] = [];
+    for (let k = 0; k < K && bestD[c * K + k] !== 0xffff; k++) out.push([bestJ[c * K + k], bestD[c * K + k] + 10]);
+    return out;
+  };
+}
+
+/** Bones that never get weights unless they're the only bone: the floor root (UE5 "root") and held-prop bones. */
+const NO_DEFORM = (name: string) => /^(root|mixamorig:?root)$/i.test(name) || /prop/i.test(name);
+
+/** Distance from p to the segment a-b. */
+function segmentDistance(p: number[], a: number[], b: number[]): number {
+  const ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+  const ap = [p[0] - a[0], p[1] - a[1], p[2] - a[2]];
+  const len2 = ab[0] * ab[0] + ab[1] * ab[1] + ab[2] * ab[2];
+  const t = len2 > 0 ? Math.max(0, Math.min(1, (ap[0] * ab[0] + ap[1] * ab[1] + ap[2] * ab[2]) / len2)) : 0;
+  const dx = ap[0] - ab[0] * t, dy = ap[1] - ab[1] * t, dz = ap[2] - ab[2] * t;
+  return Math.sqrt(dx * dx + dy * dy + dz * dz);
+}
+
+/**
+ * Give every vertex weights from the skeleton as it stands: each vertex is shared
+ * among its 4 nearest bones (joint to child joints; a joint without children
+ * reaches half its parent bone's length further).
+ *
+ * "geodesic" (default): distance is measured through the body, not through the air.
+ * The model is filled with small cubes (voxels), and each bone's distance spreads
+ * from the voxels it passes through, cube to cube, never across empty space. So an
+ * arm held in front of the chest doesn't drive the chest: the way from the arm bone
+ * to a chest vertex goes round through the shoulder. A bone outside the mesh (not
+ * fitted yet) starts from the nearest part of the body. This is the idea behind
+ * Maya's "geodesic voxel" binding.
+ * "distance": plain distance to each bone; faster, but limbs near the body pull on it.
+ *
+ * Closer bones count far more ((nearest / this)^falloff), so the middle of the
+ * forearm follows the forearm, and the elbow blends upper and lower arm.
+ *
+ * Replaces the first skin's weights; joints and inverse bind matrices are untouched,
+ * so the mesh at rest stays exactly where it was.
+ *
+ * @param method "geodesic" (default) or "distance"; see above. A mesh without triangles falls back to "distance".
+ * @throws when there's no skeleton, or the rig's bind pose differs per joint (then new
+ *         weights would move the mesh at rest).
+ */
+export function autoWeights(glb: Uint8Array, method: "geodesic" | "distance" = "geodesic"): WeightsResult {
+  const file = readGlb(glb);
+  const { json, bin } = file;
+  const skin = json.skins?.[0];
+  if (!skin) throw new Error("this model has no skeleton; add one first");
+  const nodes = json.nodes ?? [];
+  const worlds = worldMatrices(json);
+  const ibms = skin.inverseBindMatrices !== undefined ? readAccessor(json, bin, skin.inverseBindMatrices) : [];
+  const products = skin.joints.map((node, i) => mul(worlds[node], ibms[i] ?? IDENTITY));
+  // Rest position = sum of w_i x (B_i x IBM_i) x v. New weights keep it only if every product is the same.
+  const rest = products[0];
+  const spread = Math.max(...products.map((m) => Math.max(...m.map((v, k) => Math.abs(v - rest[k])))));
+  if (spread > 1e-3) throw new Error("this rig's joints don't share one bind pose, so new weights would move the mesh; re-export it in its bind pose");
+
+  // Joint tree within the skin, and each joint's segments.
+  const slot = new Map(skin.joints.map((node, i) => [node, i]));
+  const parentOf = new Map<number, number>();
+  nodes.forEach((n, i) => n.children?.forEach((c) => parentOf.set(c, i)));
+  const jointParent = skin.joints.map((node) => {
+    for (let p = parentOf.get(node); p !== undefined; p = parentOf.get(p)) if (slot.has(p)) return slot.get(p)!;
+    return -1;
+  });
+  const at = skin.joints.map((node) => [worlds[node][12], worlds[node][13], worlds[node][14]]);
+  const names = skin.joints.map((node, i) => nodes[node].name ?? `joint ${i}`);
+  const children = skin.joints.map((_, i) => jointParent.flatMap((p, c) => (p === i ? [c] : [])));
+  const skip = names.map((n) => skin.joints.length > 1 && NO_DEFORM(n));
+  if (skip.every(Boolean)) skip.fill(false);
+  const segments: Segment[] = [];
+  at.forEach((a, i) => {
+    if (skip[i]) return;
+    if (children[i].length) {
+      for (const c of children[i]) segments.push({ joint: i, a, b: at[c] });
+    } else if (jointParent[i] >= 0) {
+      const p = at[jointParent[i]];
+      segments.push({ joint: i, a, b: [a[0] + (a[0] - p[0]) * 0.5, a[1] + (a[1] - p[1]) * 0.5, a[2] + (a[2] - p[2]) * 0.5] });
+    } else {
+      segments.push({ joint: i, a, b: a });
+    }
+  });
+
+  // Every vertex at rest, per POSITION accessor (primitives that share positions share weights).
+  const meshNodes = nodes.flatMap((n, i) => (n.mesh !== undefined && n.skin === 0 ? [i] : []));
+  const restPositions = new Map<number, number[][]>();
+  const triangles: number[][][] = [];
+  for (const i of meshNodes) {
+    for (const prim of json.meshes![nodes[i].mesh!].primitives as { attributes: Record<string, number>; indices?: number; mode?: number }[]) {
+      const posIndex = prim.attributes.POSITION;
+      if (!restPositions.has(posIndex)) restPositions.set(posIndex, readAccessor(json, bin, posIndex).map((v) => apply(rest, v)));
+      if ((prim.mode ?? 4) !== 4) continue; // triangles only
+      const pts = restPositions.get(posIndex)!;
+      const idx = prim.indices !== undefined ? readAccessor(json, bin, prim.indices).map((r) => r[0]) : pts.map((_, k) => k);
+      for (let t = 0; t + 2 < idx.length; t += 3) triangles.push([pts[idx[t]], pts[idx[t + 1]], pts[idx[t + 2]]]);
+    }
+  }
+  const allPoints = [...restPositions.values()].flat();
+  // Distance of a point to each joint: through the voxelized body, or plain.
+  const field = method === "geodesic" && triangles.length ? geodesicField(allPoints, triangles, segments, skin.joints.length) : null;
+  const falloff = field ? 4 : 6;
+
+  const perPositions = new Map<number, { joints: Uint8Array | Uint16Array; weights: Uint8Array }>();
+  const counts = new Array(skin.joints.length).fill(0);
+  const wide = skin.joints.length > 255;
+  let vertices = 0;
+  {
+    for (const [posIndex, positions] of restPositions) {
+      const js = wide ? new Uint16Array(positions.length * 4) : new Uint8Array(positions.length * 4);
+      const ws = new Uint8Array(positions.length * 4);
+      const best = new Map<number, number>();
+      positions.forEach((p, n) => {
+        best.clear();
+        if (field) {
+          for (const [j, d] of field(p)) best.set(j, d);
+        }
+        if (!best.size) {
+          for (const { joint: j, a, b } of segments) {
+            const d = segmentDistance(p, a, b);
+            const prev = best.get(j);
+            if (prev === undefined || d < prev) best.set(j, d);
+          }
+        }
+        const top = [...best].sort((x, y) => x[1] - y[1]).slice(0, 4);
+        const eps = 1e-6 + top[0][1] * 1e-3;
+        let raw = top.map(([j, d]) => [j, ((top[0][1] + eps) / (d + eps)) ** falloff] as [number, number]);
+        raw = raw.filter(([, w]) => w >= 0.02);
+        const sum = raw.reduce((s, [, w]) => s + w, 0);
+        // Bytes that add up to exactly 255; the largest takes the rounding.
+        const bytes = raw.map(([, w]) => Math.round((w / sum) * 255));
+        bytes[0] += 255 - bytes.reduce((s, b) => s + b, 0);
+        raw.forEach(([j], k) => {
+          js[n * 4 + k] = j;
+          ws[n * 4 + k] = bytes[k];
+          if (bytes[k] > 0) counts[j]++;
+        });
+      });
+      vertices += positions.length;
+      perPositions.set(posIndex, { joints: js, weights: ws });
+    }
+  }
+
+  // New views and accessors for the weights; compact() then drops the old ones.
+  const parts: Uint8Array[] = [bin];
+  const length = { n: bin.length };
+  const made = new Map<number, { JOINTS_0: number; WEIGHTS_0: number }>();
+  for (const [posIndex, { joints, weights }] of perPositions) {
+    const count = json.accessors![posIndex].count;
+    const jBytes = new Uint8Array(joints.buffer);
+    const jView = json.bufferViews!.push({ buffer: 0, byteOffset: append(parts, length, jBytes), byteLength: jBytes.length, target: ARRAY_BUFFER }) - 1;
+    const wView = json.bufferViews!.push({ buffer: 0, byteOffset: append(parts, length, weights), byteLength: weights.length, target: ARRAY_BUFFER }) - 1;
+    made.set(posIndex, {
+      JOINTS_0: json.accessors!.push({ bufferView: jView, componentType: wide ? 5123 : UNSIGNED_BYTE, count, type: "VEC4" }) - 1,
+      WEIGHTS_0: json.accessors!.push({ bufferView: wView, componentType: UNSIGNED_BYTE, normalized: true, count, type: "VEC4" }) - 1,
+    });
+  }
+  for (const i of meshNodes) {
+    for (const prim of json.meshes![nodes[i].mesh!].primitives) {
+      delete prim.attributes.JOINTS_1;
+      delete prim.attributes.WEIGHTS_1;
+      Object.assign(prim.attributes, made.get(prim.attributes.POSITION));
+    }
+  }
+  const pad = (4 - (length.n % 4)) % 4;
+  if (pad) parts.push(new Uint8Array(pad));
+  const joined = new Uint8Array(length.n + pad);
+  let o = 0;
+  for (const part of parts) {
+    joined.set(part, o);
+    o += part.length;
+  }
+  const out = compact(json, joined);
+  json.buffers![0].byteLength = out.length;
+  return {
+    glb: writeGlb({ json, bin: out, rest: file.rest }),
+    vertices,
+    joints: names.map((name, i) => ({ name, vertices: counts[i] })),
+    skipped: names.filter((_, i) => skip[i]),
+  };
+}
+
+/**
+ * Rebuild the binary chunk with only the data something still uses: accessors that meshes,
+ * skins or animations reference, and the buffer views those accessors and images need.
+ * Indices are renumbered everywhere they appear. So replacing weights again and again doesn't
+ * grow the file. Files with compression or other extensions that point at data are left as they are.
+ */
+function compact(json: Gltf, bin: Uint8Array): Uint8Array {
+  const j = json as Gltf & Record<string, unknown>;
+  const ext = (j.extensionsUsed as string[] | undefined) ?? [];
+  if (ext.some((e) => /draco|meshopt|instancing|basisu/i.test(e))) return bin; // these point at data in ways not handled here
+  type Prim = { attributes: Record<string, number>; indices?: number; targets?: Record<string, number>[] };
+  type Anim = { samplers: { input: number; output: number }[] };
+  const prims = (json.meshes ?? []).flatMap((m) => m.primitives as Prim[]);
+  const anims = (j.animations as Anim[] | undefined) ?? [];
+  const images = (j.images as { bufferView?: number }[] | undefined) ?? [];
+  const accessors = json.accessors ?? [];
+  const views = json.bufferViews ?? [];
+
+  const usedAcc = new Set<number>();
+  for (const p of prims) {
+    Object.values(p.attributes).forEach((a) => usedAcc.add(a));
+    if (p.indices !== undefined) usedAcc.add(p.indices);
+    p.targets?.forEach((t) => Object.values(t).forEach((a) => usedAcc.add(a)));
+  }
+  for (const s of json.skins ?? []) if (s.inverseBindMatrices !== undefined) usedAcc.add(s.inverseBindMatrices);
+  for (const a of anims) for (const s of a.samplers) usedAcc.add(s.input).add(s.output);
+  const usedView = new Set<number>();
+  usedAcc.forEach((a) => accessors[a]?.bufferView !== undefined && usedView.add(accessors[a].bufferView!));
+  images.forEach((im) => im.bufferView !== undefined && usedView.add(im.bufferView));
+  if (views.some((v) => v.buffer !== 0)) return bin;
+
+  const accMap = new Map<number, number>();
+  const viewMap = new Map<number, number>();
+  const parts: Uint8Array[] = [];
+  const length = { n: 0 };
+  const newViews: typeof views = [];
+  views.forEach((v, i) => {
+    if (!usedView.has(i)) return;
+    viewMap.set(i, newViews.length);
+    const off = v.byteOffset ?? 0;
+    newViews.push({ ...v, byteOffset: append(parts, length, bin.subarray(off, off + v.byteLength)) });
+  });
+  json.accessors = accessors.filter((a, i) => {
+    if (!usedAcc.has(i)) return false;
+    accMap.set(i, accMap.size);
+    if (a.bufferView !== undefined) a.bufferView = viewMap.get(a.bufferView);
+    return true;
+  });
+  json.bufferViews = newViews;
+  images.forEach((im) => {
+    if (im.bufferView !== undefined) im.bufferView = viewMap.get(im.bufferView);
+  });
+  const re = (i: number) => accMap.get(i)!;
+  for (const p of prims) {
+    for (const k of Object.keys(p.attributes)) p.attributes[k] = re(p.attributes[k]);
+    if (p.indices !== undefined) p.indices = re(p.indices);
+    p.targets?.forEach((t) => Object.keys(t).forEach((k) => (t[k] = re(t[k]))));
+  }
+  for (const s of json.skins ?? []) if (s.inverseBindMatrices !== undefined) s.inverseBindMatrices = re(s.inverseBindMatrices);
+  for (const a of anims) for (const s of a.samplers) {
+    s.input = re(s.input);
+    s.output = re(s.output);
+  }
+  const pad = (4 - (length.n % 4)) % 4;
+  if (pad) parts.push(new Uint8Array(pad));
+  const out = new Uint8Array(length.n + pad);
+  let o = 0;
+  for (const part of parts) {
+    out.set(part, o);
+    o += part.length;
+  }
+  return out;
+}

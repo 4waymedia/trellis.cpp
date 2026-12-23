@@ -8,7 +8,7 @@ import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { skinMatrices } from "../../../app/src/rig-glb";
-import { add, info, move, templates } from "../src/commands";
+import { add, info, move, templates, weights } from "../src/commands";
 import { writeFileSync } from "node:fs";
 
 /** A 1 x 2 x 0.6 box (8 vertices, 12 triangles) standing on the ground, as a GLB. */
@@ -104,5 +104,15 @@ assert.throws(() => move({ input: m2.output, joint: "nope", by: [0, 0, 0], inPla
 assert.throws(() => move({ input: m2.output, joint: "hand_l", by: [0, 0, 0] }), /output path/);
 assert.throws(() => move({ input: m2.output, joint: "hand_l", by: [0, 0, 0], to: [0, 0, 0], inPlace: true }), /exactly one/);
 ok("move: refuses an unknown joint, a missing output and by + to together");
+
+// weights: the box gets shared among bones, the mesh at rest doesn't move, a second run gives the same file size
+const w = weights({ input: m2.output, output: join(dir, "weighted.glb") });
+assert.equal(w.vertices, 8);
+assert.ok(w.joints.length >= 2, "more than one joint moves vertices");
+assert.deepEqual(w.skipped, ["root"]);
+assert.ok(maxDiff(skinMatrices(readFileSync(w.output)), before) < 1e-5);
+const w2 = weights({ input: w.output, output: join(dir, "weighted2.glb") });
+assert.equal(readFileSync(w2.output).length, readFileSync(w.output).length);
+ok(`weights: ${w.joints.length} joints share the vertices, root left out, mesh unchanged, file size stable`);
 
 console.log(`\n${checks} checks passed`);

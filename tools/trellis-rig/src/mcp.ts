@@ -1,13 +1,13 @@
 // trellis-rig-mcp: the same commands as the CLI, as MCP tools over stdio, so an
 // AI agent can add a skeleton to a model and fit it.
 //
-// Tools: rig_templates, rig_info, rig_add, rig_move. They read and write GLB
+// Tools: rig_templates, rig_info, rig_add, rig_move, rig_weights. They read and write GLB
 // files on this machine by path; nothing leaves it. Results come back as JSON text.
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z, type ZodTypeAny } from "zod";
-import { add, info, move, templates } from "./commands";
+import { add, info, move, templates, weights } from "./commands";
 import { KINDS, OPTION_SPECS } from "./options";
 
 const server = new McpServer({ name: "trellis-rig", version: "0.1.0" });
@@ -97,6 +97,26 @@ server.registerTool(
   },
   async ({ path: p, joint, by, to, children, output, in_place, overwrite }) =>
     run(() => move({ input: p, joint, by, to, children, output, inPlace: in_place, overwrite })),
+);
+
+server.registerTool(
+  "rig_weights",
+  {
+    title: "Compute weights",
+    description:
+      "Weight every vertex of a rigged GLB from its skeleton as it stands: each vertex is shared among its nearest bones (measured " +
+      "through the body by default), so the mesh " +
+      "bends with them. Run after fitting the joints (rig_move); it replaces the current weights and keeps the mesh at rest where it is. " +
+      "The floor root and prop bones are left out. `unweighted` lists joints that move nothing (often outside the mesh: move them in, run again).",
+    inputSchema: {
+      path,
+      method: z.enum(["geodesic", "distance"]).optional().describe("geodesic (default): distance measured through the body, so limbs near the torso don't pull on it; distance: straight line, faster"),
+      output: z.string().optional(),
+      in_place: z.boolean().optional().describe("Update the input file instead of writing a new one"),
+      overwrite: z.boolean().optional(),
+    },
+  },
+  async ({ path: p, method, output, in_place, overwrite }) => run(() => weights({ input: p, method, output, inPlace: in_place, overwrite })),
 );
 
 await server.connect(new StdioServerTransport());

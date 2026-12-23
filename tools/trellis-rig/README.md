@@ -27,6 +27,7 @@ trellis-rig templates [--json]
 trellis-rig info <model.glb> [--json]
 trellis-rig add  <model.glb> --kind humanoid|quadruped|chain|single [options] [-o out.glb] [--overwrite] [--json]
 trellis-rig move <model.glb> --joint <name> (--by x,y,z | --to x,y,z) [--alone] (-o out.glb | --in-place) [--overwrite] [--json]
+trellis-rig weights <model.glb> [--method geodesic|distance] (-o out.glb | --in-place) [--overwrite] [--json]
 ```
 
 ```powershell
@@ -34,6 +35,7 @@ trellis-rig move <model.glb> --joint <name> (--by x,y,z | --to x,y,z) [--alone] 
 node dist\trellis-rig.mjs add reaper.glb --kind humanoid --body chibi --hand fingers --fingers 3 --foot shoe
 node dist\trellis-rig.mjs info reaper_rig.glb
 node dist\trellis-rig.mjs move reaper_rig.glb --joint hand_l --by 0,-0.04,0 --in-place
+node dist\trellis-rig.mjs weights reaper_rig.glb --in-place
 ```
 
 - `add` writes `<model>_rig.glb` by default and refuses a model that already has a skeleton.
@@ -56,6 +58,7 @@ scene units, as `info` prints them.
 | `rig_info` | Joints: name, parent, position, vertices each one moves; the model's bounding box |
 | `rig_add` | Add a default skeleton (options as fields), write `<input>_rig.glb` or `output` |
 | `rig_move` | Move a joint by `by` or `to`; children along unless `children: false`; `output` or `in_place` |
+| `rig_weights` | Weight every vertex from the skeleton as it stands (nearest bones share it); `output` or `in_place` |
 
 Claude Code:
 
@@ -78,9 +81,18 @@ Claude Desktop (`claude_desktop_config.json`) or any MCP client:
 
 ## What a new skeleton is
 
-Skeleton only: glTF allows a skin only on meshes that carry weights, so `add`
-binds every vertex to the root joint. The model looks and exports as before; real
-weights are a later step. Fit the joints with `move` (or Studio's handles) first.
+`add` binds every vertex to the root joint (glTF allows a skin only on meshes
+that carry weights), so the model looks and exports as before but nothing bends yet.
+The order is: `add` → fit the joints with `move` (or Studio's handles) → `weights`.
+
+`weights` shares each vertex among its 4 nearest bones (bone = joint to child
+joints), closer bones counting far more. By default distance is **geodesic**: measured
+through the model's voxels, never across empty space, so an arm held in front of the
+chest doesn't drive the chest (the way round goes through the shoulder). `--method
+distance` uses straight-line distance instead. The floor root and prop bones are left
+out. It's a good first pass; cloth between the legs (robes) may stretch on wide
+strides. **Fit the joints first**: a joint in the wrong place (e.g. the shoulder joint
+at the fist) gives wrong weights whatever the method.
 
 ## Limits
 

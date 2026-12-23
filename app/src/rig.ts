@@ -69,6 +69,12 @@ interface SkinnedMesh {
   skeleton: { bones: Bone[]; boneInverses: Mat4[] };
   geometry: { attributes: Record<string, BufferAttr | undefined> };
 }
+/**
+ * Joint positions, test rotations and inverse bind matrices, by joint name: what Ctrl+Z
+ * puts back. By name, so it still applies after the file is reloaded (e.g. undoing Auto weights).
+ */
+export type RigState = { name: string; position: number[]; turn: [number, number, number]; inverse: number[] | null }[];
+
 /** The parts of model-viewer's scene the rig view uses (see Viewer.rigScene). */
 export interface RigScene {
   camera: unknown;
@@ -191,6 +197,13 @@ export class RigView {
   private resetMovesBtn = document.createElement("button");
   private removeBtn = document.createElement("button");
   private removeHandler: (() => void) | null = null;
+  private weightsBtn = document.createElement("button");
+  private weightsNote = document.createElement("span");
+  private weightsHandler: (() => void) | null = null;
+  /** A slider drag in progress (one undo step per drag, not per tick). */
+  private sliding = false;
+  /** Called just before every edit (move, turn, reset) with the state to go back to; main.ts keeps the undo history. */
+  onEdit: ((before: RigState) => void) | null = null;
   private moved = document.createElement("span");
 
   /**
@@ -223,6 +236,49 @@ export class RigView {
   set onRemove(handler: (() => void) | null) {
     this.removeHandler = handler;
     this.removeBtn.classList.toggle("hidden", !handler);
+  }
+
+  /** Show the Auto weights button, which calls this. */
+  set onWeights(handler: (() => void) | null) {
+    this.weightsHandler = handler;
+    this.weightsBtn.classList.toggle("hidden", !handler);
+  }
+
+  /** Show that Auto weights is running (it takes a second or two on big models). */
+  setWeightsBusy(busy: boolean): void {
+    this.weightsBtn.disabled = busy;
+    this.weightsBtn.textContent = busy ? "Computing…" : "Auto weights";
+  }
+
+  /** Joints, test rotations and inverse bind matrices as they are now (see RigState). */
+  snapshot(): RigState {
+    return this.joints.map((j) => ({
+      name: j.bone.name,
+      position: [j.bone.position.x, j.bone.position.y, j.bone.position.z],
+      turn: [...j.turn],
+      inverse: this.inverses.get(j.bone)?.[0]?.toArray([]) ?? null,
+    }));
+  }
+
+  /** Put back a snapshot; joints are matched by name, and ones it doesn't list stay as they are. */
+  restoreState(state: RigState): void {
+    const byName = new Map(state.map((s) => [s.name, s]));
+    for (const j of this.joints) {
+      const s = byName.get(j.bone.name);
+      if (!s) continue;
+      j.bone.position.set(s.position[0], s.position[1], s.position[2]);
+      j.turn = [...s.turn];
+      this.apply(j);
+      if (s.inverse) for (const m of this.inverses.get(j.bone) ?? []) m.fromArray(s.inverse);
+    }
+    for (const j of this.joints) if (j.parent < 0) j.bone.updateMatrixWorld(true);
+    this.refreshControls();
+    this.scene?.queueRender();
+  }
+
+  /** Record the state before an edit, for undo. */
+  private edit(): void {
+    this.onEdit?.(this.snapshot());
   }
 
   /** Whether any joint has been moved (Save GLB then writes the edited rig). */
@@ -353,7 +409,12 @@ export class RigView {
       input.setAttribute("aria-label", `Rotate ${axis}`);
       const value = document.createElement("span");
       value.className = "mono";
-      input.addEventListener("input", () => this.turn(a, Number(input.value)));
+      input.addEventListener("input", () => {
+        if (!this.sliding) this.edit(); // one undo step per drag of the slider
+        this.sliding = true;
+        this.turn(a, Number(input.value));
+      });
+      input.addEventListener("change", () => (this.sliding = false));
       row.append(axis, input, value);
       this.sliders.push({ input, value });
       return row;
@@ -368,8 +429,14 @@ export class RigView {
     const buttons = document.createElement("div");
     buttons.className = "rig-buttons";
     buttons.append(
-      button(this.resetJointBtn, "Reset joint", () => this.resetJoint()),
-      button(this.resetPoseBtn, "Reset pose", () => this.resetPose()),
+      button(this.resetJointBtn, "Reset joint", () => {
+        this.edit();
+        this.resetJoint();
+      }),
+      button(this.resetPoseBtn, "Reset pose", () => {
+        this.edit();
+        this.resetPose();
+      }),
     );
     const note = document.createElement("span");
     note.className = "rig-detail";
@@ -386,11 +453,29 @@ export class RigView {
     const moveButtons = document.createElement("div");
     moveButtons.className = "rig-buttons";
     moveButtons.append(
-      button(this.resetMovesBtn, "Undo all moves", () => this.resetMoves()),
+      button(this.resetMovesBtn, "Undo all moves", () => {
+        this.edit();
+        this.resetMoves();
+      }),
       button(this.removeBtn, "Remove skeleton", () => this.removeHandler?.()),
     );
     this.removeBtn.classList.add("hidden");
-    this.panel.append(this.tree, this.title, this.detail, ...rows, buttons, note, moveHead, moveNote, this.moved, moveButtons);
+    const weightsHead = document.createElement("span");
+    weightsHead.className = "rig-title";
+    weightsHead.textContent = "Weights";
+    this.weightsNote.className = "rig-detail";
+    const weightButtons = document.createElement("div");
+    weightButtons.className = "rig-buttons";
+    weightButtons.append(button(this.weightsBtn, "Auto weights", () => this.weightsHandler?.()));
+    this.weightsBtn.classList.add("hidden");
+    const undoNote = document.createElement("span");
+    undoNote.className = "rig-detail";
+    undoNote.textContent = "Ctrl+Z undoes the last change.";
+    this.panel.append(
+      this.tree, this.title, this.detail, ...rows, buttons, note,
+      moveHead, moveNote, this.moved, moveButtons,
+      weightsHead, this.weightsNote, weightButtons, undoNote,
+    );
   }
 
   private select(index: number): void {
@@ -428,6 +513,12 @@ export class RigView {
     const moved = this.joints.filter((j) => !j.bone.position.equals(j.home)).length;
     this.resetMovesBtn.disabled = moved === 0;
     this.moved.textContent = moved ? `${moved} joint${moved > 1 ? "s" : ""} changed. Save GLB writes them.` : "";
+    const weighted = this.joints.filter((j) => j.verts > 0).length;
+    this.weightsNote.textContent =
+      weighted <= 1 && this.joints.length > 1
+        ? "No weights yet: turning shows the bones only. Fit the joints, then Auto weights."
+        : "Auto weights shares each vertex among its nearest bones, measured through the body, from the joints as they are now. It replaces the current weights.";
+    this.weightsNote.classList.toggle("rig-warn", weighted <= 1 && this.joints.length > 1);
   }
 
   // ---- moving joints ----
@@ -493,6 +584,7 @@ export class RigView {
     const joint = this.joints[drag.index];
     if (!drag.started) {
       if (Math.hypot(e.clientX - drag.x, e.clientY - drag.y) < DRAG_START_PX) return;
+      this.edit();
       this.resetPose(); // moves are made in the file's pose
       drag.started = true;
       drag.start = this.worldPos(joint.bone);

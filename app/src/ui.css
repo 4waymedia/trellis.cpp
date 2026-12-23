@@ -511,6 +511,7 @@ line.rig-axis:hover, circle.rig-axis:hover { stroke-width: 5; }
 .rig-row.on { background: var(--bg-seg-on); color: #fff; }
 .rig-title { font-size: 13px; font-weight: 500; }
 .rig-detail { font-size: 11px; color: var(--text-secondary); }
+.rig-detail.rig-warn { color: var(--warn); }
 .rig-slider { display: grid; grid-template-columns: 12px minmax(0, 1fr) 38px; align-items: center; gap: 8px; font-size: 11px; }
 .rig-slider input { width: 100%; accent-color: var(--accent); }
 .rig-slider .mono { text-align: right; }

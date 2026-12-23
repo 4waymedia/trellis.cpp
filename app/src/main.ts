@@ -12,9 +12,9 @@ import { buildHandoff } from "./handoff";
 import { fovOf, paramChips, tileLabel } from "./options";
 import { getPrefs } from "./prefs";
 import { GenerationQueue } from "./queue";
-import { RigView } from "./rig";
+import { RigView, type RigState } from "./rig";
 import { RigCreator } from "./rig-create";
-import { addSkeleton } from "./rig-glb";
+import { addSkeleton, autoWeights } from "./rig-glb";
 import { buildRig } from "./rig-templates";
 import { renderSettings } from "./settings";
 import { StageTracker } from "./stages";
@@ -631,9 +631,12 @@ resetViewBtn.addEventListener("click", () => viewer.resetView());
  * Rig button. A model with a skeleton opens the Rig view (rig.ts); one without
  * opens "New skeleton" (rig-create.ts), whose rig is written into a copy of the
  * GLB (rig-glb.ts) and then opened in the Rig view for fitting.
+ *
+ * Create skeleton, Auto weights and Remove skeleton each make a new copy of the
+ * model in memory; the file on disk only changes through Save GLB.
  */
-/** The copy made by "Create skeleton", and the model it was made from (for Remove skeleton). */
-let addedRig: Blob | null = null;
+/** The latest copy made here (Save GLB names it _rig), and the model before Create skeleton (for Remove skeleton). */
+let studioGlb: Blob | null = null;
 let unrigged: Blob | null = null;
 
 function setRigOpen(open: boolean): void {
@@ -646,55 +649,148 @@ function setRigOpen(open: boolean): void {
 }
 rigBtn.addEventListener("click", () => setRigOpen(!(rig.isOpen || rigCreator.isOpen)));
 
+// ---- Undo (Ctrl+Z) ----
+// One history for both kinds of change: rig edits (moves, turns, resets; rig.ts reports
+// each one through onEdit) and whole-file steps (Create skeleton, Auto weights, Remove
+// skeleton), which reload the copy from before. Rig states are by joint name, so older
+// rig steps still apply after a file step has been undone. Opening another model clears it.
+
+type UndoStep =
+  | { kind: "rig"; state: RigState }
+  | { kind: "file"; glb: Blob; state: RigState; studio: Blob | null; unrigged: Blob | null };
+const history: UndoStep[] = [];
+const HISTORY_MAX = 50;
+/** Set while this code reloads the viewer itself, so onModel keeps the history. */
+let ownLoad = false;
+let undoing = false;
+
+function remember(step: UndoStep): void {
+  history.push(step);
+  if (history.length > HISTORY_MAX) history.shift();
+}
+rig.onEdit = (state) => remember({ kind: "rig", state });
+
+/** The state a whole-file step goes back to. */
+const fileStep = (): UndoStep => ({ kind: "file", glb: currentGlb!, state: rig.snapshot(), studio: studioGlb, unrigged });
+
+/**
+ * Show a copy made here and make it the current model. `vars` are applied before loading
+ * (onModel reads them) and put back if the load fails.
+ */
+async function showCopy(glb: Blob, vars: { studio: Blob | null; unrigged: Blob | null }): Promise<boolean> {
+  const was = { current: currentGlb, studio: studioGlb, unrigged };
+  currentGlb = glb;
+  studioGlb = vars.studio;
+  unrigged = vars.unrigged;
+  ownLoad = true;
+  try {
+    await viewer.load(glb);
+    return true;
+  } catch (e) {
+    currentGlb = was.current;
+    studioGlb = was.studio;
+    unrigged = was.unrigged;
+    toast(`Couldn't show the model: ${(e as Error).message}`, "err");
+    return false;
+  } finally {
+    ownLoad = false;
+  }
+}
+
+async function undo(): Promise<void> {
+  const step = history.pop();
+  if (!step || undoing) return;
+  undoing = true;
+  try {
+    if (step.kind === "rig") {
+      rig.restoreState(step.state);
+    } else if (await showCopy(step.glb, { studio: step.studio, unrigged: step.unrigged })) {
+      rig.restoreState(step.state);
+      setRigOpen(true);
+    } else {
+      history.push(step); // nothing changed; keep it
+    }
+  } finally {
+    undoing = false;
+  }
+}
+
+document.addEventListener("keydown", (e) => {
+  if (!(e.ctrlKey || e.metaKey) || e.shiftKey || e.altKey || e.key.toLowerCase() !== "z") return;
+  // Text fields keep their own undo.
+  const t = e.target as HTMLElement | null;
+  if (t?.closest("textarea, [contenteditable], input:not([type=range]):not([type=button]):not([type=checkbox])")) return;
+  if (!history.length) return;
+  e.preventDefault();
+  void undo();
+});
+
 const rigCreator = new RigCreator($("rig-create-panel"), async (options) => {
   if (!currentGlb) return;
-  const from = currentGlb;
+  const before = fileStep();
   let glb: Blob;
   try {
-    const bytes = addSkeleton(new Uint8Array(await from.arrayBuffer()), (box) => buildRig(options, box));
+    const bytes = addSkeleton(new Uint8Array(await currentGlb.arrayBuffer()), (box) => buildRig(options, box));
     glb = new Blob([bytes as BlobPart], { type: "model/gltf-binary" });
   } catch (e) {
     toast(`Couldn't add the skeleton: ${(e as Error).message}`, "err");
     return;
   }
-  addedRig = glb;
-  unrigged = from;
-  try {
-    await viewer.load(glb);
-  } catch (e) {
-    addedRig = unrigged = null;
-    toast(`Couldn't show the rigged model: ${(e as Error).message}`, "err");
-    return;
-  }
-  currentGlb = glb;
+  if (!(await showCopy(glb, { studio: glb, unrigged: currentGlb }))) return;
+  remember(before);
   setRigOpen(true);
-  toast(`Added a ${rig.jointCount}-joint skeleton. Fit the joints with the handles, then Save GLB.`, "ok");
+  toast(`Added a ${rig.jointCount}-joint skeleton. Fit the joints with the handles, then Auto weights and Save GLB.`, "ok");
 });
+
+/** Auto weights: bake any moved joints into a copy, then weight every vertex from that skeleton (rig-glb.ts). */
+rig.onWeights = async () => {
+  if (!currentGlb) return;
+  const before = fileStep();
+  let glb: Blob;
+  let summary: string;
+  rig.setWeightsBusy(true);
+  await new Promise((r) => setTimeout(r, 30)); // let "Computing…" show before the work blocks the page
+  try {
+    const src = rig.isEdited ? await rig.exportGlb(currentGlb) : currentGlb;
+    const r = autoWeights(new Uint8Array(await src.arrayBuffer()));
+    glb = new Blob([r.glb as BlobPart], { type: "model/gltf-binary" });
+    const used = r.joints.filter((j) => j.vertices > 0).length;
+    summary = `Weighted ${r.vertices.toLocaleString("en-US")} vertices across ${used} joints${r.skipped.length ? ` (left out: ${r.skipped.join(", ")})` : ""}. Turn a joint to test, Ctrl+Z to undo.`;
+  } catch (e) {
+    rig.restoreState(before.kind === "file" ? before.state : []); // exportGlb reset the test pose
+    toast(`Couldn't compute weights: ${(e as Error).message}`, "err");
+    return;
+  } finally {
+    rig.setWeightsBusy(false);
+  }
+  if (!(await showCopy(glb, { studio: glb, unrigged }))) return;
+  remember(before);
+  setRigOpen(true);
+  toast(summary, "ok");
+};
 
 viewer.onModel = () => {
   const wasOpen = rig.isOpen || rigCreator.isOpen;
+  if (!ownLoad) {
+    history.length = 0; // another model: its own history
+    studioGlb = unrigged = null;
+  }
   rig.attach(viewer.rigScene);
   rigBtn.disabled = false;
   rigBtn.title = rig.hasRig
     ? `Show the skeleton (${rig.jointCount} joints) and test how it bends`
     : "This model has no skeleton: add one";
-  const ours = viewer.loadedBlob !== null && viewer.loadedBlob === addedRig;
+  const ours = viewer.loadedBlob !== null && viewer.loadedBlob === studioGlb && unrigged !== null;
   rig.onRemove = ours ? () => void removeAddedRig() : null;
   setRigOpen(wasOpen);
 };
 
-/** Go back to the model as it was before "Create skeleton". */
+/** Go back to the model as it was before "Create skeleton" (Ctrl+Z brings the skeleton back). */
 async function removeAddedRig(): Promise<void> {
-  if (!unrigged) return;
-  const original = unrigged;
-  try {
-    await viewer.load(original);
-  } catch (e) {
-    toast((e as Error).message, "err");
-    return;
-  }
-  currentGlb = original;
-  addedRig = unrigged = null;
+  if (!unrigged || !currentGlb) return;
+  const before = fileStep();
+  if (!(await showCopy(unrigged, { studio: null, unrigged: null }))) return;
+  remember(before);
   setRigOpen(true); // opens New skeleton again
 }
 
@@ -785,7 +881,7 @@ saveGlbBtn.addEventListener("click", async () => {
     }
   }
   const bytes = new Uint8Array(await glb.arrayBuffer());
-  const rigged = glb !== currentGlb || currentGlb === addedRig;
+  const rigged = glb !== currentGlb || (studioGlb !== null && currentGlb === studioGlb);
   const base = (currentName.replace(/\.[^.]+$/, "") || "model") + (rigged ? "_rig" : "");
   const ok = await saveBytes(`${base}.glb`, bytes);
   if (ok) toast("Saved", "ok");
