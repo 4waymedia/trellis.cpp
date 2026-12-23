@@ -1,0 +1,28 @@
+{
+  "name": "trellis-rig",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Add, inspect and fit skeletons in GLB files, from the command line or as an MCP server for AI agents",
+  "type": "module",
+  "bin": {
+    "trellis-rig": "dist/trellis-rig.mjs",
+    "trellis-rig-mcp": "dist/trellis-rig-mcp.mjs"
+  },
+  "scripts": {
+    "build": "esbuild src/cli.ts --bundle --platform=node --target=node20 --format=esm --outfile=dist/trellis-rig.mjs --banner:js=\"#!/usr/bin/env node\" && esbuild src/mcp.ts --bundle --platform=node --target=node20 --format=esm --outfile=dist/trellis-rig-mcp.mjs --banner:js=\"#!/usr/bin/env node\"",
+    "typecheck": "tsc --noEmit",
+    "test": "esbuild test/smoke.ts --bundle --platform=node --target=node20 --format=esm --outfile=dist/smoke.mjs --log-level=warning && node dist/smoke.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^20.19.43",
+    "esbuild": "^0.28.2",
+    "typescript": "^5.9.3"
+  }
+}
