@@ -5,7 +5,10 @@
 
 import {
   defaultOptions,
+  FOOT_TYPES,
+  footHasToes,
   RIG_KINDS,
+  type FootType,
   type ChainDirection,
   type HumanoidOptions,
   type QuadrupedOptions,
@@ -24,6 +27,17 @@ function el<K extends keyof HTMLElementTagNameMap>(tag: K, className = "", text 
   if (className) node.className = className;
   if (text) node.textContent = text;
   return node;
+}
+
+/** Foot type (3 x 2 grid), plus a toe count when the type has toes. Changing the type redraws the fields. */
+function footFields(o: { foot: FootType; toes: number }, redraw: () => void): HTMLElement[] {
+  const type = segField("Feet", FOOT_TYPES, o.foot, (v) => {
+    o.foot = v;
+    redraw();
+  });
+  type.querySelector(".seg")?.classList.add("rig-grid3");
+  if (!footHasToes(o.foot)) return [type];
+  return [type, segField("Toes per foot", nums([1, 2, 3, 4, 5]), o.toes, (v) => (o.toes = v))];
 }
 
 /** Label above a segmented control; picking a choice calls onPick. */
@@ -148,14 +162,23 @@ export class RigCreator {
           ], h.arms, hs("arms")),
           segField("Spine bones", nums([2, 3, 4, 5]), h.spine, hs("spine")),
           segField("Neck bones", nums([1, 2]), h.neck, hs("neck")),
-          segField("Fingers (besides the thumb)", nums([0, 1, 2, 3, 4]), h.fingers, hs("fingers")),
-          segField("Thumb", onOff, h.thumb, hs("thumb")),
-          segField("Bones per finger", nums([1, 2, 3]), h.fingerBones, hs("fingerBones")),
-          segField("Toes", [
-            { value: 0, label: "0" },
-            { value: 1, label: "1", title: "One bone for the front of the foot" },
-            ...nums([2, 3, 4, 5]),
-          ], h.toes, hs("toes")),
+          segField<HumanoidOptions["hand"]>("Hands", [
+            { value: "simple", label: "Simple", title: "The hand bone only: enough to hold, wave and swing" },
+            { value: "fingers", label: "Fingers", title: "Fingers and thumb with their own bones" },
+          ], h.hand, (v) => {
+            h.hand = v;
+            this.renderFields();
+          }),
+        );
+        if (h.hand === "fingers") {
+          rows.push(
+            segField("Fingers (besides the thumb)", nums([1, 2, 3, 4]), h.fingers, hs("fingers")),
+            segField("Thumb", onOff, h.thumb, hs("thumb")),
+            segField("Bones per finger", nums([1, 2, 3]), h.fingerBones, hs("fingerBones")),
+          );
+        }
+        rows.push(
+          ...footFields(h, () => this.renderFields()),
           segField("Tail bones", nums([0, 2, 3, 4, 6, 8]), h.tail, hs("tail")),
           segField("Prop bone (right hand)", onOff, h.prop, hs("prop")),
         );
@@ -172,7 +195,7 @@ export class RigCreator {
           segField("Spine bones", nums([2, 3, 4, 5]), q.spine, qs("spine")),
           segField("Neck bones", nums([1, 2, 3]), q.neck, qs("neck")),
           segField("Tail bones", nums([0, 2, 3, 4, 6, 8]), q.tail, qs("tail")),
-          segField("Toes", onOff, q.toes, qs("toes")),
+          ...footFields(q, () => this.renderFields()),
         );
         break;
       }
