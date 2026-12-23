@@ -13,6 +13,9 @@ import { fovOf, paramChips, tileLabel } from "./options";
 import { getPrefs } from "./prefs";
 import { GenerationQueue } from "./queue";
 import { RigView } from "./rig";
+import { RigCreator } from "./rig-create";
+import { addSkeleton } from "./rig-glb";
+import { buildRig } from "./rig-templates";
 import { renderSettings } from "./settings";
 import { StageTracker } from "./stages";
 import { initTitlebar } from "./titlebar";
@@ -624,22 +627,76 @@ function setViewerTools(on: boolean): void {
 }
 resetViewBtn.addEventListener("click", () => viewer.resetView());
 
-/** Rig view (rig.ts): the skeleton and joint test. Off unless the model has a skeleton. */
+/**
+ * Rig button. A model with a skeleton opens the Rig view (rig.ts); one without
+ * opens "New skeleton" (rig-create.ts), whose rig is written into a copy of the
+ * GLB (rig-glb.ts) and then opened in the Rig view for fitting.
+ */
+/** The copy made by "Create skeleton", and the model it was made from (for Remove skeleton). */
+let addedRig: Blob | null = null;
+let unrigged: Blob | null = null;
+
 function setRigOpen(open: boolean): void {
   rig.setOpen(open);
-  rigBtn.classList.toggle("on", rig.isOpen);
-  rigBtn.setAttribute("aria-pressed", String(rig.isOpen));
+  if (rig.hasRig) rigCreator.setOpen(false);
+  else rigCreator.setOpen(open);
+  const on = rig.isOpen || rigCreator.isOpen;
+  rigBtn.classList.toggle("on", on);
+  rigBtn.setAttribute("aria-pressed", String(on));
 }
-rigBtn.addEventListener("click", () => setRigOpen(!rig.isOpen));
+rigBtn.addEventListener("click", () => setRigOpen(!(rig.isOpen || rigCreator.isOpen)));
+
+const rigCreator = new RigCreator($("rig-create-panel"), async (options) => {
+  if (!currentGlb) return;
+  const from = currentGlb;
+  let glb: Blob;
+  try {
+    const bytes = addSkeleton(new Uint8Array(await from.arrayBuffer()), (box) => buildRig(options, box));
+    glb = new Blob([bytes as BlobPart], { type: "model/gltf-binary" });
+  } catch (e) {
+    toast(`Couldn't add the skeleton: ${(e as Error).message}`, "err");
+    return;
+  }
+  addedRig = glb;
+  unrigged = from;
+  try {
+    await viewer.load(glb);
+  } catch (e) {
+    addedRig = unrigged = null;
+    toast(`Couldn't show the rigged model: ${(e as Error).message}`, "err");
+    return;
+  }
+  currentGlb = glb;
+  setRigOpen(true);
+  toast(`Added a ${rig.jointCount}-joint skeleton. Fit the joints with the handles, then Save GLB.`, "ok");
+});
+
 viewer.onModel = () => {
-  const wasOpen = rig.isOpen;
+  const wasOpen = rig.isOpen || rigCreator.isOpen;
   rig.attach(viewer.rigScene);
-  rigBtn.disabled = !rig.hasRig;
+  rigBtn.disabled = false;
   rigBtn.title = rig.hasRig
     ? `Show the skeleton (${rig.jointCount} joints) and test how it bends`
-    : "This model has no skeleton";
+    : "This model has no skeleton: add one";
+  const ours = viewer.loadedBlob !== null && viewer.loadedBlob === addedRig;
+  rig.onRemove = ours ? () => void removeAddedRig() : null;
   setRigOpen(wasOpen);
 };
+
+/** Go back to the model as it was before "Create skeleton". */
+async function removeAddedRig(): Promise<void> {
+  if (!unrigged) return;
+  const original = unrigged;
+  try {
+    await viewer.load(original);
+  } catch (e) {
+    toast((e as Error).message, "err");
+    return;
+  }
+  currentGlb = original;
+  addedRig = unrigged = null;
+  setRigOpen(true); // opens New skeleton again
+}
 
 /** Camera view (Free | Top | Front | Side); see Viewer.setView. */
 const viewSeg = $("view-seg");
@@ -728,7 +785,8 @@ saveGlbBtn.addEventListener("click", async () => {
     }
   }
   const bytes = new Uint8Array(await glb.arrayBuffer());
-  const base = (currentName.replace(/\.[^.]+$/, "") || "model") + (glb !== currentGlb ? "_rig" : "");
+  const rigged = glb !== currentGlb || currentGlb === addedRig;
+  const base = (currentName.replace(/\.[^.]+$/, "") || "model") + (rigged ? "_rig" : "");
   const ok = await saveBytes(`${base}.glb`, bytes);
   if (ok) toast("Saved", "ok");
 });

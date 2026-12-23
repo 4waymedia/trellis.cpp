@@ -496,6 +496,11 @@ line.rig-axis:hover, circle.rig-axis:hover { stroke-width: 5; }
 }
 /* Make room, so the panel never covers the model. */
 .viewer-panel:has(.rig-panel:not(.hidden)) .viewer-mount { right: 246px; }
+.seg.rig-kinds { grid-auto-flow: row; grid-template-columns: 1fr 1fr; }
+.seg.rig-grid3 { grid-auto-flow: row; grid-template-columns: repeat(3, 1fr); }
+.rig-create-fields { flex: 1; min-height: 0; overflow: auto; display: grid; gap: 10px; align-content: start; }
+.rig-create-fields .field-label { font-size: 11px; }
+.rig-panel .primary-btn.small { width: 100%; }
 .rig-tree { flex: 1; min-height: 80px; overflow: auto; }
 .rig-row {
   display: block; width: 100%; height: 22px; padding: 0 8px; border: none; border-radius: var(--r-chip);

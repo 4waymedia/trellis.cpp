@@ -201,6 +201,8 @@ export class Viewer {
   /** Which camera view is on; it stays across model loads. */
   private view: ViewPreset = "free";
 
+  /** The file shown now (set before onModel runs). */
+  loadedBlob: Blob | null = null;
   /** Called after each model load, once shading is applied (used by the rig view). */
   onModel: (() => void) | null = null;
 
@@ -230,6 +232,7 @@ export class Viewer {
         if (this.clay) this.applyClay();
         this.removeWireframe(); // the old overlays left with the old model
         if (this.wire) this.applyWireframe();
+        this.loadedBlob = glb;
         this.onModel?.();
         resolve();
       };

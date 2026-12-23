@@ -189,6 +189,8 @@ export class RigView {
   private resetJointBtn = document.createElement("button");
   private resetPoseBtn = document.createElement("button");
   private resetMovesBtn = document.createElement("button");
+  private removeBtn = document.createElement("button");
+  private removeHandler: (() => void) | null = null;
   private moved = document.createElement("span");
 
   /**
@@ -215,6 +217,12 @@ export class RigView {
 
   get isOpen(): boolean {
     return this.open;
+  }
+
+  /** Show a "Remove skeleton" button that calls this (a rig added in Studio), or hide it (null). */
+  set onRemove(handler: (() => void) | null) {
+    this.removeHandler = handler;
+    this.removeBtn.classList.toggle("hidden", !handler);
   }
 
   /** Whether any joint has been moved (Save GLB then writes the edited rig). */
@@ -377,7 +385,11 @@ export class RigView {
     this.moved.className = "rig-detail";
     const moveButtons = document.createElement("div");
     moveButtons.className = "rig-buttons";
-    moveButtons.append(button(this.resetMovesBtn, "Undo all moves", () => this.resetMoves()));
+    moveButtons.append(
+      button(this.resetMovesBtn, "Undo all moves", () => this.resetMoves()),
+      button(this.removeBtn, "Remove skeleton", () => this.removeHandler?.()),
+    );
+    this.removeBtn.classList.add("hidden");
     this.panel.append(this.tree, this.title, this.detail, ...rows, buttons, note, moveHead, moveNote, this.moved, moveButtons);
   }
 
