@@ -4,7 +4,7 @@
 
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, dirname, extname, join, resolve } from "node:path";
-import { addSkeleton, autoWeights, moveJoint, readRig, type RigInfo } from "../../../app/src/rig-glb";
+import { addSkeleton, assignWeights, autoWeights, moveJoint, readRig, type RigInfo } from "../../../app/src/rig-glb";
 import { buildRig, defaultOptions } from "../../../app/src/rig-templates";
 import { KINDS, OPTION_SPECS, flagOf, parseRigOptions } from "./options";
 
@@ -141,6 +141,29 @@ export function weights(a: WeightsArgs) {
     skipped: r.skipped,
     note: "Joints in `unweighted` move no vertices: usually they sit outside the mesh (move them in, then run weights again) or are end bones.",
   };
+}
+
+export interface AssignArgs {
+  input: string;
+  joint: string;
+  /** Corners of an axis-aligned box in scene coordinates (as info reports positions). */
+  min: number[];
+  max: number[];
+  /** Smooth edge: blend reach beyond the box, as a fraction of the model's size (0-0.2; default 0 = hard). */
+  smooth?: number;
+  output?: string;
+  inPlace?: boolean;
+  overwrite?: boolean;
+}
+
+/** Everything inside a box follows one joint 100% (e.g. a staff to the hand that holds it). */
+export function assign(a: AssignArgs) {
+  if (a.min?.length !== 3 || a.max?.length !== 3) throw new Error("the box needs min and max, three numbers each");
+  const out = outputPath(a.input, a.output, undefined, !!a.inPlace, !!a.overwrite);
+  const r = assignWeights(readGlbFile(a.input), a.joint, { box: { min: a.min, max: a.max } }, a.smooth ?? 0);
+  if (!r.vertices) throw new Error("no vertices in that box (positions are in scene units; see info for the model's box)");
+  writeFileSync(out, r.glb);
+  return { output: out, joint: r.joint, vertices: r.vertices, blended: r.blended };
 }
 
 /** "x,y,z" → three numbers. */

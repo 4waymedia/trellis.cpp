@@ -14,7 +14,7 @@ import { getPrefs } from "./prefs";
 import { GenerationQueue } from "./queue";
 import { RigView, type RigState } from "./rig";
 import { RigCreator } from "./rig-create";
-import { addSkeleton, autoWeights } from "./rig-glb";
+import { addSkeleton, assignWeights, autoWeights } from "./rig-glb";
 import { buildRig } from "./rig-templates";
 import { renderSettings } from "./settings";
 import { StageTracker } from "./stages";
@@ -743,6 +743,36 @@ const rigCreator = new RigCreator($("rig-create-panel"), async (options) => {
 });
 
 /** Auto weights: bake any moved joints into a copy, then weight every vertex from that skeleton (rig-glb.ts). */
+/** Assign area: everything in the box follows one joint 100% (rig-glb.ts assignWeights), as a new copy. */
+rig.onAssign = async (req) => {
+  if (!currentGlb) return;
+  const before = fileStep();
+  let glb: Blob;
+  let count = 0;
+  let blended = 0;
+  try {
+    const src = rig.isEdited ? await rig.exportGlb(currentGlb) : currentGlb;
+    const r = assignWeights(new Uint8Array(await src.arrayBuffer()), req.joint, {
+      screen: { matrix: req.matrix, rect: req.rect, through: req.through },
+    }, req.smooth);
+    count = r.vertices;
+    blended = r.blended;
+    glb = new Blob([r.glb as BlobPart], { type: "model/gltf-binary" });
+  } catch (e) {
+    toast(`Couldn't assign: ${(e as Error).message}`, "err");
+    return;
+  }
+  if (!count) {
+    toast(req.through ? "No vertices in that box." : "No visible vertices in that box. Try Through, or another view.");
+    return;
+  }
+  if (!(await showCopy(glb, { studio: glb, unrigged }))) return;
+  remember(before);
+  setRigOpen(true);
+  const soft = blended ? `, ${blended.toLocaleString("en-US")} around them blend in` : "";
+  toast(`${count.toLocaleString("en-US")} vertices now follow ${req.label} fully${soft}. Ctrl+Z to undo.`, "ok");
+};
+
 rig.onWeights = async () => {
   if (!currentGlb) return;
   const before = fileStep();

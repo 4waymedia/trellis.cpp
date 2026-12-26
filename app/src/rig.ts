@@ -69,7 +69,35 @@ interface SkinnedMesh {
   skeleton: { bones: Bone[]; boneInverses: Mat4[] };
   geometry: Geometry;
   material: unknown;
+  matrixWorld: Mat4;
+  bindMatrix: Mat4;
+  bindMatrixInverse: Mat4;
 }
+interface Camera {
+  projectionMatrix: Mat4;
+  matrixWorldInverse: Mat4;
+}
+/** What the Assign area box hands to main.ts: the joint and the region for rig-glb.ts assignWeights. */
+export interface AssignRequest {
+  /** The joint's place in the file's skin (skin.joints order). */
+  joint: number;
+  /** Its name as shown here, for messages. */
+  label: string;
+  /** Mesh coordinates to clip space, column-major. */
+  matrix: number[];
+  /** [x0, y0, x1, y1] in normalized device coordinates. */
+  rect: number[];
+  through: boolean;
+  /** Smooth edge: blend reach as a fraction of the model's size (0 = hard edge). */
+  smooth: number;
+}
+
+/** Edge choices for Assign area: how far the blend reaches beyond the box. */
+const EDGES = [
+  { smooth: 0, label: "Hard", title: "Exactly the box: a sharp line where it meets the next part" },
+  { smooth: 0.03, label: "Soft", title: "Vertices just outside blend towards the joint, so the seam bends softly" },
+  { smooth: 0.06, label: "Softer", title: "A wider blend beyond the box" },
+];
 interface Geometry {
   attributes: Record<string, BufferAttr | undefined>;
   setAttribute(name: string, attribute: unknown): void;
@@ -257,6 +285,16 @@ export class RigView {
   private heatMeshes: HeatMesh[] = [];
   private heatBtn = document.createElement("button");
   private legend = document.createElement("div");
+  /** Assign area: drawing a box assigns what's inside to the selected joint. Stays on across reloads. */
+  private assignOn = false;
+  private assignThrough = false;
+  private assignSmooth = 0.03;
+  private assignHandler: ((r: AssignRequest) => void) | null = null;
+  private assignBtn = document.createElement("button");
+  private assignOptions = document.createElement("div");
+  private catcher = document.createElementNS(SVG_NS, "rect");
+  private box = document.createElementNS(SVG_NS, "rect");
+  private boxStart: { x: number; y: number; pointer: number } | null = null;
   /** A slider drag in progress (one undo step per drag, not per tick). */
   private sliding = false;
   /** Called just before every edit (move, turn, reset) with the state to go back to; main.ts keeps the undo history. */
@@ -269,6 +307,18 @@ export class RigView {
    */
   constructor(mount: HTMLElement, private panel: HTMLElement) {
     this.svg.classList.add("rig-overlay", "hidden");
+    // Assign area: a see-through layer that takes the drag instead of the camera, and the box itself.
+    this.catcher.classList.add("rig-catcher", "hidden");
+    this.catcher.setAttribute("width", "100%");
+    this.catcher.setAttribute("height", "100%");
+    this.box.classList.add("rig-box", "hidden");
+    this.catcher.addEventListener("pointerdown", (e) => this.startBox(e));
+    this.catcher.addEventListener("pointermove", (e) => this.moveBox(e));
+    this.catcher.addEventListener("pointerup", (e) => this.endBox(e));
+    this.catcher.addEventListener("pointercancel", () => this.cancelBox());
+    window.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && this.assignOn) this.setAssignMode(false);
+    });
     this.label.classList.add("rig-label");
     this.buildGizmo();
     mount.appendChild(this.svg);
@@ -305,6 +355,98 @@ export class RigView {
   setWeightsBusy(busy: boolean): void {
     this.weightsBtn.disabled = busy;
     this.weightsBtn.textContent = busy ? "Computing…" : "Auto weights";
+  }
+
+  /** Show the Assign area button, which hands each box to this. */
+  set onAssign(handler: ((r: AssignRequest) => void) | null) {
+    this.assignHandler = handler;
+    this.assignBtn.classList.toggle("hidden", !handler);
+    if (!handler) this.setAssignMode(false);
+  }
+
+  /**
+   * Turn Assign area on or off. On: the camera stops taking drags (a box is drawn instead), the
+   * test pose is reset so the box matches the rest pose, and the weight view comes on.
+   */
+  setAssignMode(on: boolean): void {
+    const was = this.assignOn;
+    this.assignOn = on && this.hasRig && !!this.assignHandler;
+    this.assignBtn.classList.toggle("on", this.assignOn);
+    this.assignBtn.setAttribute("aria-pressed", String(this.assignOn));
+    this.assignBtn.textContent = this.assignOn ? "Done assigning" : "Assign area";
+    this.assignOptions.classList.toggle("hidden", !this.assignOn);
+    this.catcher.classList.toggle("hidden", !this.assignOn);
+    this.cancelBox();
+    if (this.assignOn && !was) {
+      if (this.joints.some((j) => j.turn.some((d) => d !== 0))) {
+        this.edit();
+        this.resetPose();
+      }
+      if (!this.heatOn) this.setWeightView(true);
+    }
+  }
+
+  private svgPoint(e: PointerEvent): { x: number; y: number } {
+    const r = this.svg.getBoundingClientRect();
+    return { x: e.clientX - r.left, y: e.clientY - r.top };
+  }
+
+  private startBox(e: PointerEvent): void {
+    if (e.button !== 0 || !this.assignOn) return;
+    e.preventDefault();
+    e.stopPropagation();
+    this.boxStart = { ...this.svgPoint(e), pointer: e.pointerId };
+    this.catcher.setPointerCapture(e.pointerId);
+    this.drawBox(this.boxStart, this.boxStart);
+    this.box.classList.remove("hidden");
+  }
+
+  private moveBox(e: PointerEvent): void {
+    if (!this.boxStart || this.boxStart.pointer !== e.pointerId) return;
+    this.drawBox(this.boxStart, this.svgPoint(e));
+  }
+
+  private drawBox(a: { x: number; y: number }, b: { x: number; y: number }): void {
+    this.box.setAttribute("x", String(Math.min(a.x, b.x)));
+    this.box.setAttribute("y", String(Math.min(a.y, b.y)));
+    this.box.setAttribute("width", String(Math.abs(a.x - b.x)));
+    this.box.setAttribute("height", String(Math.abs(a.y - b.y)));
+  }
+
+  private cancelBox(): void {
+    this.boxStart = null;
+    this.box.classList.add("hidden");
+  }
+
+  /** Box done: turn it into a region in the mesh's own coordinates and hand it over. */
+  private endBox(e: PointerEvent): void {
+    const start = this.boxStart;
+    if (!start || start.pointer !== e.pointerId) return;
+    const end = this.svgPoint(e);
+    this.cancelBox();
+    const joint = this.joints[this.selected];
+    const mesh = this.meshes[0];
+    const camera = this.scene?.camera as Camera | undefined;
+    if (!joint || !mesh || !camera || Math.abs(end.x - start.x) < 4 || Math.abs(end.y - start.y) < 4) return;
+    // Rendered position = mesh.matrixWorld x bindMatrixInverse x (B x IBM) x bindMatrix x v, and at rest
+    // B x IBM is the same for every joint, so the root's will do.
+    const root = this.joints[0];
+    root.bone.updateWorldMatrix(true, false);
+    const inverse = this.inverses.get(root.bone)?.[0];
+    if (!inverse) return;
+    const matrix = camera.projectionMatrix.clone()
+      .multiply(camera.matrixWorldInverse)
+      .multiply(mesh.matrixWorld)
+      .multiply(mesh.bindMatrixInverse)
+      .multiply(root.bone.matrixWorld)
+      .multiply(inverse)
+      .multiply(mesh.bindMatrix)
+      .toArray([]);
+    const { clientWidth: w, clientHeight: h } = this.svg;
+    const ndc = (p: { x: number; y: number }) => [(p.x / w) * 2 - 1, 1 - (p.y / h) * 2];
+    const index = this.skinBones.indexOf(joint.bone);
+    if (index < 0) return;
+    this.assignHandler?.({ joint: index, label: joint.label, matrix, rect: [...ndc(start), ...ndc(end)], through: this.assignThrough, smooth: this.assignSmooth });
   }
 
   /** Joints, test rotations and inverse bind matrices as they are now (see RigState). */
@@ -345,6 +487,7 @@ export class RigView {
 
   /** Read the skeleton of a newly loaded model (null scene = nothing to read). */
   attach(scene: RigScene | null): void {
+    const keep = this.joints[this.selected]?.bone.name;
     this.heatMeshes = []; // the old model and its materials are gone
     this.scene = scene;
     this.joints = [];
@@ -368,7 +511,10 @@ export class RigView {
       this.readJoints(meshes);
       this.readInverses(meshes);
     }
-    this.select(this.joints.length ? 0 : -1);
+    // Keep the same joint selected across reloads (Auto weights, Assign area, undo).
+    const again = keep ? this.joints.findIndex((j) => j.bone.name === keep) : -1;
+    this.select(again >= 0 ? again : this.joints.length ? 0 : -1);
+    if (this.assignOn) this.setAssignMode(this.hasRig);
     if (!this.hasRig) this.setOpen(false);
     else if (this.heatOn && this.open) this.applyHeat();
   }
@@ -484,9 +630,10 @@ export class RigView {
       return false;
     };
     for (const bone of bones) if (!hasBoneAbove(bone)) add(bone, -1, 0);
-    // Lines first, then dots, so a dot is never covered by a bone; label on top.
-    this.svg.append(...this.joints.flatMap((j) => (j.line ? [j.line] : [])));
-    this.svg.append(...this.joints.map((j) => j.dot), this.label, this.gizmo);
+    // Assign catcher at the back (so joints stay clickable), then lines, dots (never covered by a
+    // bone), label and the X/Y/Z handle; the Assign box on top.
+    this.svg.append(this.catcher, ...this.joints.flatMap((j) => (j.line ? [j.line] : [])));
+    this.svg.append(...this.joints.map((j) => j.dot), this.label, this.gizmo, this.box);
     this.tree.append(...this.joints.map((j) => j.row));
   }
 
@@ -609,6 +756,55 @@ export class RigView {
       button(this.heatBtn, "Show weights", () => this.setWeightView(!this.heatOn)),
       button(this.weightsBtn, "Auto weights", () => this.weightsHandler?.()),
     );
+    // Assign area: button, then (while on) Visible only / Through and a hint.
+    const assignRow = document.createElement("div");
+    assignRow.className = "rig-buttons";
+    assignRow.append(button(this.assignBtn, "Assign area", () => this.setAssignMode(!this.assignOn)));
+    this.assignBtn.setAttribute("aria-pressed", "false");
+    this.assignBtn.title = "Drag a box on the model: everything inside follows the selected joint 100%";
+    this.assignBtn.classList.add("hidden");
+    this.assignOptions.className = "rig-assign hidden";
+    const seg = document.createElement("div");
+    seg.className = "seg compact";
+    const opts = [
+      { through: false, label: "Visible only", title: "Only what faces you inside the box" },
+      { through: true, label: "Through", title: "Everything inside the box, front to back" },
+    ].map((o) => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "seg-opt" + (o.through === this.assignThrough ? " on" : "");
+      b.textContent = o.label;
+      b.title = o.title;
+      b.addEventListener("click", () => {
+        this.assignThrough = o.through;
+        opts.forEach((x, i) => x.classList.toggle("on", [false, true][i] === o.through));
+      });
+      return b;
+    });
+    seg.append(...opts);
+    const edgeSeg = document.createElement("div");
+    edgeSeg.className = "seg compact";
+    edgeSeg.setAttribute("aria-label", "Edge");
+    const edgeOpts = EDGES.map((o) => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "seg-opt" + (o.smooth === this.assignSmooth ? " on" : "");
+      b.textContent = o.label;
+      b.title = o.title;
+      b.addEventListener("click", () => {
+        this.assignSmooth = o.smooth;
+        edgeOpts.forEach((x, i) => x.classList.toggle("on", EDGES[i].smooth === o.smooth));
+      });
+      return b;
+    });
+    edgeSeg.append(...edgeOpts);
+    const edgeLabel = document.createElement("span");
+    edgeLabel.className = "field-label";
+    edgeLabel.textContent = "Edge";
+    const hint = document.createElement("span");
+    hint.className = "rig-detail";
+    hint.textContent = "Drag a box on the model: inside follows the selected joint 100%. Click a joint to switch. Esc or the button again to stop.";
+    this.assignOptions.append(seg, edgeLabel, edgeSeg, hint);
     this.heatBtn.setAttribute("aria-pressed", "false");
     this.heatBtn.title = "Colour the model by how much the selected joint moves each part: blue none, red full";
     this.weightsBtn.classList.add("hidden");
@@ -627,7 +823,7 @@ export class RigView {
     this.panel.append(
       this.tree, this.title, this.detail, ...rows, buttons, note,
       moveHead, moveNote, this.moved, moveButtons,
-      weightsHead, this.weightsNote, weightButtons, this.legend, undoNote,
+      weightsHead, this.weightsNote, weightButtons, this.legend, assignRow, this.assignOptions, undoNote,
     );
   }
 

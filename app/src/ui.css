@@ -517,6 +517,9 @@ line.rig-axis:hover, circle.rig-axis:hover { stroke-width: 5; }
 .rig-detail.rig-warn { color: var(--warn); }
 .rig-buttons .ghost-btn.on { color: var(--accent-light); border-color: var(--accent); }
 .rig-legend { display: grid; gap: 3px; }
+.rig-catcher { fill: transparent; pointer-events: all; cursor: crosshair; }
+.rig-box { fill: rgba(126, 160, 255, 0.12); stroke: var(--accent-light); stroke-width: 1.5; stroke-dasharray: 5 3; pointer-events: none; }
+.rig-assign { display: grid; gap: 6px; }
 .rig-legend-bar { display: block; height: 8px; border-radius: 4px; }
 .rig-legend-ends { display: flex; justify-content: space-between; font-size: 10px; color: var(--text-secondary); }
 .rig-slider { display: grid; grid-template-columns: 12px minmax(0, 1fr) 38px; align-items: center; gap: 8px; font-size: 11px; }

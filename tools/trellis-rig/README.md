@@ -28,6 +28,7 @@ trellis-rig info <model.glb> [--json]
 trellis-rig add  <model.glb> --kind humanoid|quadruped|chain|single [options] [-o out.glb] [--overwrite] [--json]
 trellis-rig move <model.glb> --joint <name> (--by x,y,z | --to x,y,z) [--alone] (-o out.glb | --in-place) [--overwrite] [--json]
 trellis-rig weights <model.glb> [--method geodesic|distance] (-o out.glb | --in-place) [--overwrite] [--json]
+trellis-rig assign  <model.glb> --joint <name> --box x0,y0,z0,x1,y1,z1 [--smooth 0.03] (-o out.glb | --in-place) [--overwrite] [--json]
 ```
 
 ```powershell
@@ -58,6 +59,7 @@ scene units, as `info` prints them.
 | `rig_info` | Joints: name, parent, position, vertices each one moves; the model's bounding box |
 | `rig_add` | Add a default skeleton (options as fields), write `<input>_rig.glb` or `output` |
 | `rig_move` | Move a joint by `by` or `to`; children along unless `children: false`; `output` or `in_place` |
+| `rig_assign` | Everything inside a box (scene coordinates) follows one joint 100%: a staff with its hand |
 | `rig_weights` | Weight every vertex from the skeleton as it stands (nearest bones share it); `output` or `in_place` |
 
 Claude Code:
@@ -93,6 +95,14 @@ distance` uses straight-line distance instead. The floor root and prop bones are
 out. It's a good first pass; cloth between the legs (robes) may stretch on wide
 strides. **Fit the joints first**: a joint in the wrong place (e.g. the shoulder joint
 at the fist) gives wrong weights whatever the method.
+
+`assign` then fixes parts that must move rigidly with one bone: everything inside a
+box gets 100% on that joint (a staff with the hand that holds it, a helmet with the
+head). `--smooth` blends the vertices just outside the box towards the joint, by distance
+along the surface (a fraction of the model's size: 0.03 soft, 0.06 softer), so the seam
+bends softly instead of creasing. Run it after `weights`, which would replace it. In Studio the same tool is
+**Assign area**: drag a box on the model; "Visible only" skips what's hidden behind, and
+Edge (Hard / Soft / Softer) is the same smoothing.
 
 ## Limits
 

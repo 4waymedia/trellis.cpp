@@ -1,13 +1,13 @@
 // trellis-rig-mcp: the same commands as the CLI, as MCP tools over stdio, so an
 // AI agent can add a skeleton to a model and fit it.
 //
-// Tools: rig_templates, rig_info, rig_add, rig_move, rig_weights. They read and write GLB
+// Tools: rig_templates, rig_info, rig_add, rig_move, rig_weights, rig_assign. They read and write GLB
 // files on this machine by path; nothing leaves it. Results come back as JSON text.
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z, type ZodTypeAny } from "zod";
-import { add, info, move, templates, weights } from "./commands";
+import { add, assign, info, move, templates, weights } from "./commands";
 import { KINDS, OPTION_SPECS } from "./options";
 
 const server = new McpServer({ name: "trellis-rig", version: "0.1.0" });
@@ -117,6 +117,29 @@ server.registerTool(
     },
   },
   async ({ path: p, method, output, in_place, overwrite }) => run(() => weights({ input: p, method, output, inPlace: in_place, overwrite })),
+);
+
+server.registerTool(
+  "rig_assign",
+  {
+    title: "Assign a box to one joint",
+    description:
+      "Give every vertex inside an axis-aligned box (scene coordinates, like rig_info's positions and box) 100% weight on one joint; " +
+      "other vertices keep theirs. For parts that must move rigidly with one bone: a staff or weapon with the hand that holds it, a " +
+      "helmet with the head. Run after rig_weights (which would replace it). The mesh at rest doesn't move.",
+    inputSchema: {
+      path,
+      joint: z.string().describe("Joint name, as rig_info lists it"),
+      min: vec3.describe("Box corner [x, y, z] with the smallest values"),
+      max: vec3.describe("Box corner [x, y, z] with the largest values"),
+      smooth: z.number().min(0).max(0.2).optional().describe("Blend beyond the box along the surface, as a fraction of the model's size: 0 hard edge (default), 0.03 soft, 0.06 softer"),
+      output: z.string().optional(),
+      in_place: z.boolean().optional().describe("Update the input file instead of writing a new one"),
+      overwrite: z.boolean().optional(),
+    },
+  },
+  async ({ path: p, joint, min, max, smooth, output, in_place, overwrite }) =>
+    run(() => assign({ input: p, joint, min, max, smooth, output, inPlace: in_place, overwrite })),
 );
 
 await server.connect(new StdioServerTransport());

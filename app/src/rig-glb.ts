@@ -902,13 +902,33 @@ export function autoWeights(glb: Uint8Array, method: "geodesic" | "distance" = "
     }
   }
 
-  // New views and accessors for the weights; compact() then drops the old ones.
+  const out = writeWeights(file, meshNodes, perPositions, wide);
+  return {
+    glb: out,
+    vertices,
+    joints: names.map((name, i) => ({ name, vertices: counts[i] })),
+    skipped: names.filter((_, i) => skip[i]),
+  };
+}
+
+/**
+ * Put new JOINTS_0 / WEIGHTS_0 (4 joints per vertex; weights as bytes adding up to 255) on every
+ * primitive of the given mesh nodes, per POSITION accessor, and drop the old ones (compact).
+ */
+function writeWeights(
+  file: Glb,
+  meshNodes: number[],
+  perPositions: Map<number, { joints: Uint8Array | Uint16Array; weights: Uint8Array }>,
+  wide: boolean,
+): Uint8Array {
+  const { json, bin } = file;
+  const nodes = json.nodes ?? [];
   const parts: Uint8Array[] = [bin];
   const length = { n: bin.length };
   const made = new Map<number, { JOINTS_0: number; WEIGHTS_0: number }>();
   for (const [posIndex, { joints, weights }] of perPositions) {
     const count = json.accessors![posIndex].count;
-    const jBytes = new Uint8Array(joints.buffer);
+    const jBytes = new Uint8Array(joints.buffer, joints.byteOffset, joints.byteLength);
     const jView = json.bufferViews!.push({ buffer: 0, byteOffset: append(parts, length, jBytes), byteLength: jBytes.length, target: ARRAY_BUFFER }) - 1;
     const wView = json.bufferViews!.push({ buffer: 0, byteOffset: append(parts, length, weights), byteLength: weights.length, target: ARRAY_BUFFER }) - 1;
     made.set(posIndex, {
@@ -918,9 +938,11 @@ export function autoWeights(glb: Uint8Array, method: "geodesic" | "distance" = "
   }
   for (const i of meshNodes) {
     for (const prim of json.meshes![nodes[i].mesh!].primitives) {
+      const m = made.get(prim.attributes.POSITION);
+      if (!m) continue;
       delete prim.attributes.JOINTS_1;
       delete prim.attributes.WEIGHTS_1;
-      Object.assign(prim.attributes, made.get(prim.attributes.POSITION));
+      Object.assign(prim.attributes, m);
     }
   }
   const pad = (4 - (length.n % 4)) % 4;
@@ -933,12 +955,295 @@ export function autoWeights(glb: Uint8Array, method: "geodesic" | "distance" = "
   }
   const out = compact(json, joined);
   json.buffers![0].byteLength = out.length;
+  return writeGlb({ json, bin: out, rest: file.rest });
+}
+
+// ---- assigning an area to one joint ----
+
+/**
+ * Which vertices to assign. `box`: an axis-aligned box in scene coordinates (as readRig reports
+ * positions). `screen`: a rectangle on screen; `matrix` (column-major) takes a vertex in mesh
+ * coordinates to clip space, `rect` is [x0, y0, x1, y1] in normalized device coordinates (-1..1),
+ * and `through` takes hidden vertices too (default: only those facing the camera in the rectangle).
+ */
+export type AssignRegion =
+  | { box: { min: number[]; max: number[] } }
+  | { screen: { matrix: number[]; rect: number[]; through?: boolean } };
+
+export interface AssignResult {
+  glb: Uint8Array;
+  joint: string;
+  /** Vertices that now follow the joint 100%. */
+  vertices: number;
+  /** Vertices around them that now blend towards it (Smooth edge). */
+  blended: number;
+}
+
+/** Smooth edge: how far the blend reaches beyond the region, as a fraction of the model's size (its box diagonal). */
+export const SMOOTH_MAX = 0.2;
+
+/**
+ * Give every vertex in a region 100% weight on one joint; all other vertices keep their weights.
+ * Joints and inverse bind matrices are untouched, so the mesh at rest stays where it is.
+ * @throws when there's no skeleton, the joint isn't in it, or the rig's bind pose differs per joint.
+ */
+export function assignWeights(glb: Uint8Array, joint: string | number, region: AssignRegion, smooth = 0): AssignResult {
+  if (!(smooth >= 0 && smooth <= SMOOTH_MAX)) throw new Error(`smooth must be from 0 to ${SMOOTH_MAX} (a fraction of the model's size)`);
+  const file = readGlb(glb);
+  const { json, bin } = file;
+  const skin = json.skins?.[0];
+  if (!skin) throw new Error("this model has no skeleton; add one first");
+  const nodes = json.nodes ?? [];
+  // By name, or by place in the skin (Studio: three.js changes some names, e.g. drops ":").
+  const matches = typeof joint === "number" ? (skin.joints[joint] !== undefined ? [joint] : []) : skin.joints.flatMap((node, i) => (nodes[node].name === joint ? [i] : []));
+  if (!matches.length) throw new Error(typeof joint === "number" ? `no joint number ${joint}` : `no joint named "${joint}"`);
+  if (matches.length > 1) throw new Error(`more than one joint is named "${joint}"`);
+  const target = matches[0];
+  const targetName = nodes[skin.joints[target]].name ?? `joint ${target}`;
+  const worlds = worldMatrices(json);
+  const ibms = skin.inverseBindMatrices !== undefined ? readAccessor(json, bin, skin.inverseBindMatrices) : [];
+  const products = skin.joints.map((node, i) => mul(worlds[node], ibms[i] ?? IDENTITY));
+  const rest = products[0];
+  if (Math.max(...products.map((m) => Math.max(...m.map((v, k) => Math.abs(v - rest[k]))))) > 1e-3) {
+    throw new Error("this rig's joints don't share one bind pose, so weights can't be edited safely");
+  }
+
+  const meshNodes = nodes.flatMap((n, i) => (n.mesh !== undefined && n.skin === 0 ? [i] : []));
+  const wide = skin.joints.length > 255;
+  // Current weights per POSITION accessor, as 4 joints + bytes per vertex.
+  const data = new Map<number, { positions: number[][]; joints: Uint8Array | Uint16Array; weights: Uint8Array }>();
+  for (const i of meshNodes) {
+    for (const prim of json.meshes![nodes[i].mesh!].primitives) {
+      const posIndex = prim.attributes.POSITION;
+      if (data.has(posIndex)) continue;
+      const positions = readAccessor(json, bin, posIndex);
+      const js = wide ? new Uint16Array(positions.length * 4) : new Uint8Array(positions.length * 4);
+      const ws = new Uint8Array(positions.length * 4);
+      const oldJ = prim.attributes.JOINTS_0 !== undefined ? readAccessor(json, bin, prim.attributes.JOINTS_0) : [];
+      const oldW = prim.attributes.WEIGHTS_0 !== undefined ? readAccessor(json, bin, prim.attributes.WEIGHTS_0) : [];
+      positions.forEach((_, v) => {
+        const w = oldW[v] ?? [1, 0, 0, 0];
+        const sum = w.reduce((a, b) => a + Math.max(0, b), 0) || 1;
+        const bytes = w.map((x) => Math.round((Math.max(0, x) / sum) * 255));
+        bytes[0] += 255 - bytes.reduce((a, b) => a + b, 0);
+        for (let c = 0; c < 4; c++) {
+          // A weight that rounds to 0 lets go of its joint too (glTF validators flag a joint with no weight).
+          js[v * 4 + c] = bytes[c] > 0 ? oldJ[v]?.[c] ?? 0 : 0;
+          ws[v * 4 + c] = bytes[c];
+        }
+      });
+      data.set(posIndex, { positions, joints: js, weights: ws });
+    }
+  }
+
+  // Pick the vertices.
+  const picked: [number, number][] = []; // [POSITION accessor, vertex]
+  if ("box" in region) {
+    const { min, max } = region.box;
+    for (const [posIndex, { positions }] of data) {
+      positions.forEach((v, n) => {
+        const p = apply(rest, v);
+        if (p.every((x, k) => x >= Math.min(min[k], max[k]) && x <= Math.max(min[k], max[k]))) picked.push([posIndex, n]);
+      });
+    }
+  } else {
+    const { matrix: m, rect, through } = region.screen;
+    const [x0, x1] = [Math.min(rect[0], rect[2]), Math.max(rect[0], rect[2])];
+    const [y0, y1] = [Math.min(rect[1], rect[3]), Math.max(rect[1], rect[3])];
+    const inside: { key: [number, number]; x: number; y: number; depth: number }[] = [];
+    let near = Infinity, far = -Infinity;
+    for (const [posIndex, { positions }] of data) {
+      positions.forEach((v, n) => {
+        const w = m[3] * v[0] + m[7] * v[1] + m[11] * v[2] + m[15]; // distance in front of the camera
+        if (w <= 0) return;
+        near = Math.min(near, w);
+        far = Math.max(far, w);
+        const x = (m[0] * v[0] + m[4] * v[1] + m[8] * v[2] + m[12]) / w;
+        const y = (m[1] * v[0] + m[5] * v[1] + m[9] * v[2] + m[13]) / w;
+        if (x >= x0 && x <= x1 && y >= y0 && y <= y1) inside.push({ key: [posIndex, n], x, y, depth: w });
+      });
+    }
+    if (through) {
+      for (const p of inside) picked.push(p.key);
+    } else {
+      // Facing the camera: within a small depth of the nearest vertex in the same small cell of the
+      // rectangle (a coarse depth buffer of the vertices themselves).
+      const cells = 160;
+      const sx = cells / Math.max(x1 - x0, y1 - y0, 1e-9);
+      const gw = Math.ceil((x1 - x0) * sx) + 1;
+      const gh = Math.ceil((y1 - y0) * sx) + 1;
+      const front = new Float64Array(gw * gh).fill(Infinity);
+      const cellOf = (p: { x: number; y: number }) => Math.floor((p.x - x0) * sx) + gw * Math.floor((p.y - y0) * sx);
+      for (const p of inside) front[cellOf(p)] = Math.min(front[cellOf(p)], p.depth);
+      const tolerance = 0.04 * (far - near);
+      for (const p of inside) if (p.depth <= front[cellOf(p)] + tolerance) picked.push(p.key);
+    }
+  }
+
+  // Smooth edge: around the region, blend towards the joint by distance along the surface.
+  const blend = smooth > 0 && picked.length ? edgeBlend(json, bin, meshNodes, data, rest, picked, smooth) : [];
+  for (const [posIndex, n] of picked) {
+    const { joints, weights } = data.get(posIndex)!;
+    joints.set([target, 0, 0, 0], n * 4);
+    weights.set([255, 0, 0, 0], n * 4);
+  }
+  for (const [posIndex, n, t] of blend) {
+    const { joints, weights } = data.get(posIndex)!;
+    // Old weights scaled by (1 - t), plus t on the joint; then the 4 largest, as bytes adding up to 255.
+    const mix = new Map<number, number>();
+    for (let c = 0; c < 4; c++) {
+      const w = weights[n * 4 + c] / 255;
+      if (w > 0) mix.set(joints[n * 4 + c], (mix.get(joints[n * 4 + c]) ?? 0) + w * (1 - t));
+    }
+    mix.set(target, (mix.get(target) ?? 0) + t);
+    const top = [...mix].sort((a, b) => b[1] - a[1]).slice(0, 4);
+    const sum = top.reduce((a, [, w]) => a + w, 0) || 1;
+    const bytes = top.map(([, w]) => Math.round((w / sum) * 255));
+    bytes[0] += 255 - bytes.reduce((a, b) => a + b, 0);
+    for (let c = 0; c < 4; c++) {
+      const b = bytes[c] ?? 0;
+      joints[n * 4 + c] = b > 0 ? top[c][0] : 0;
+      weights[n * 4 + c] = b;
+    }
+  }
   return {
-    glb: writeGlb({ json, bin: out, rest: file.rest }),
-    vertices,
-    joints: names.map((name, i) => ({ name, vertices: counts[i] })),
-    skipped: names.filter((_, i) => skip[i]),
+    glb: picked.length ? writeWeights(file, meshNodes, data, wide) : glb,
+    joint: targetName,
+    vertices: picked.length,
+    blended: blend.length,
   };
+}
+
+/**
+ * The vertices around a picked region and how much each should blend towards it: t = 1 right at
+ * the edge, falling smoothly to 0 at `fraction` of the model's size, measured along the surface
+ * (triangle edges, with split vertices at UV seams joined by position), so the blend runs up the
+ * sleeve and doesn't jump across a gap to a nearby part.
+ * @returns [POSITION accessor, vertex, t] for each vertex outside the region within reach.
+ */
+function edgeBlend(
+  json: Gltf,
+  bin: Uint8Array,
+  meshNodes: number[],
+  data: Map<number, { positions: number[][] }>,
+  rest: M4,
+  picked: [number, number][],
+  fraction: number,
+): [number, number, number][] {
+  // One id per distinct position, across all primitives.
+  const world = new Map<number, number[][]>();
+  for (const [posIndex, { positions }] of data) world.set(posIndex, positions.map((v) => apply(rest, v)));
+  const all = [...world.values()].flat();
+  const min = [Infinity, Infinity, Infinity];
+  const max = [-Infinity, -Infinity, -Infinity];
+  for (const p of all) for (let k = 0; k < 3; k++) {
+    min[k] = Math.min(min[k], p[k]);
+    max[k] = Math.max(max[k], p[k]);
+  }
+  const size = Math.hypot(max[0] - min[0], max[1] - min[1], max[2] - min[2]) || 1;
+  const reach = fraction * size;
+  const snap = size * 1e-6;
+  const ids = new Map<string, number>();
+  const idOf = new Map<number, Int32Array>();
+  const points: number[][] = [];
+  for (const [posIndex, ps] of world) {
+    const out = new Int32Array(ps.length);
+    ps.forEach((p, n) => {
+      const key = `${Math.round(p[0] / snap)},${Math.round(p[1] / snap)},${Math.round(p[2] / snap)}`;
+      let id = ids.get(key);
+      if (id === undefined) {
+        id = points.length;
+        ids.set(key, id);
+        points.push(p);
+      }
+      out[n] = id;
+    });
+    idOf.set(posIndex, out);
+  }
+  // Neighbours from the triangles.
+  const nbr: number[][] = points.map(() => []);
+  const nodes = json.nodes ?? [];
+  const seenPrim = new Set<string>();
+  for (const i of meshNodes) {
+    for (const prim of json.meshes![nodes[i].mesh!].primitives as { attributes: Record<string, number>; indices?: number; mode?: number }[]) {
+      const posIndex = prim.attributes.POSITION;
+      const key = `${posIndex}:${prim.indices}`;
+      if (seenPrim.has(key) || (prim.mode ?? 4) !== 4) continue;
+      seenPrim.add(key);
+      const id = idOf.get(posIndex)!;
+      const idx = prim.indices !== undefined ? readAccessor(json, bin, prim.indices).map((r) => r[0]) : [...id.keys()];
+      for (let t = 0; t + 2 < idx.length; t += 3) {
+        const [a, b, c] = [id[idx[t]], id[idx[t + 1]], id[idx[t + 2]]];
+        nbr[a].push(b, c);
+        nbr[b].push(a, c);
+        nbr[c].push(a, b);
+      }
+    }
+  }
+  // Shortest distance along the surface from the region (Dijkstra with a binary heap, stopping at reach).
+  const dist = new Float64Array(points.length).fill(Infinity);
+  const inside = new Uint8Array(points.length);
+  const heap: number[] = []; // ids, ordered by dist
+  const push = (id: number) => {
+    heap.push(id);
+    let i = heap.length - 1;
+    while (i > 0) {
+      const p = (i - 1) >> 1;
+      if (dist[heap[p]] <= dist[heap[i]]) break;
+      [heap[p], heap[i]] = [heap[i], heap[p]];
+      i = p;
+    }
+  };
+  const pop = (): number => {
+    const top = heap[0];
+    const last = heap.pop()!;
+    if (heap.length) {
+      heap[0] = last;
+      let i = 0;
+      for (;;) {
+        const l = 2 * i + 1, r = l + 1;
+        let m = i;
+        if (l < heap.length && dist[heap[l]] < dist[heap[m]]) m = l;
+        if (r < heap.length && dist[heap[r]] < dist[heap[m]]) m = r;
+        if (m === i) break;
+        [heap[m], heap[i]] = [heap[i], heap[m]];
+        i = m;
+      }
+    }
+    return top;
+  };
+  for (const [posIndex, n] of picked) {
+    const id = idOf.get(posIndex)![n];
+    if (inside[id]) continue;
+    inside[id] = 1;
+    dist[id] = 0;
+    push(id);
+  }
+  const done = new Uint8Array(points.length);
+  while (heap.length) {
+    const a = pop();
+    if (done[a]) continue;
+    done[a] = 1;
+    const pa = points[a];
+    for (const b of nbr[a]) {
+      if (done[b]) continue;
+      const pb = points[b];
+      const d = dist[a] + Math.hypot(pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]);
+      if (d < dist[b] && d < reach) {
+        dist[b] = d;
+        push(b);
+      }
+    }
+  }
+  const out: [number, number, number][] = [];
+  for (const [posIndex, id] of idOf) {
+    id.forEach((v, n) => {
+      if (inside[v] || !(dist[v] < reach)) return;
+      const x = 1 - dist[v] / reach;
+      out.push([posIndex, n, x * x * (3 - 2 * x)]); // smoothstep: soft at both ends of the blend
+    });
+  }
+  return out;
 }
 
 /**

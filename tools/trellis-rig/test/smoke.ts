@@ -8,7 +8,7 @@ import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { skinMatrices } from "../../../app/src/rig-glb";
-import { add, info, move, templates, weights } from "../src/commands";
+import { add, assign, info, move, templates, weights } from "../src/commands";
 import { writeFileSync } from "node:fs";
 
 /** A 1 x 2 x 0.6 box (8 vertices, 12 triangles) standing on the ground, as a GLB. */
@@ -114,5 +114,24 @@ assert.ok(maxDiff(skinMatrices(readFileSync(w.output)), before) < 1e-5);
 const w2 = weights({ input: w.output, output: join(dir, "weighted2.glb") });
 assert.equal(readFileSync(w2.output).length, readFileSync(w.output).length);
 ok(`weights: ${w.joints.length} joints share the vertices, root left out, mesh unchanged, file size stable`);
+
+// assign: the top half of the box to the head; everything there follows it fully, mesh unchanged
+const a = assign({ input: w.output, joint: "head", min: [-1, 1, -1], max: [1, 3, 1], output: join(dir, "assigned.glb") });
+assert.equal(a.vertices, 4);
+const ai = info(a.output);
+assert.equal(ai.joints.find((j) => j.name === "head")!.vertices >= 4, true);
+assert.ok(maxDiff(skinMatrices(readFileSync(a.output)), before) < 1e-5);
+assert.throws(() => assign({ input: w.output, joint: "head", min: [5, 5, 5], max: [6, 6, 6], output: join(dir, "none.glb") }), /no vertices/);
+ok("assign: box to head, 4 vertices, mesh unchanged; empty box refused");
+
+// smooth edge reaches along the surface: the box's bottom vertices are a 2-unit edge away, beyond the
+// widest reach (0.2 x the 2.3-unit diagonal), so none blend; the mesh stays put; smooth > 0.2 is refused.
+// (Real blending is covered on dense meshes: 148 / 285 vertices around the dark mage's hand.)
+const s = assign({ input: w.output, joint: "head", min: [-1, 1, -1], max: [1, 3, 1], smooth: 0.2, output: join(dir, "smoothed.glb") });
+assert.equal(s.vertices, 4);
+assert.equal(s.blended, 0);
+assert.ok(maxDiff(skinMatrices(readFileSync(s.output)), before) < 1e-5);
+assert.throws(() => assign({ input: w.output, joint: "head", min: [-1, 1, -1], max: [1, 3, 1], smooth: 0.5, output: join(dir, "bad.glb") }), /smooth must be/);
+ok("assign smooth: reach follows the surface (nothing within it here), mesh unchanged; smooth > 0.2 refused");
 
 console.log(`\n${checks} checks passed`);

@@ -6,11 +6,12 @@
 //   trellis-rig move <model.glb> --joint hand_l (--by x,y,z | --to x,y,z) [--alone]
 //                    (-o out.glb | --in-place) [--overwrite] [--json]
 //   trellis-rig weights <model.glb> (-o out.glb | --in-place) [--overwrite] [--json]
+//   trellis-rig assign <model.glb> --joint hand_r --box x0,y0,z0,x1,y1,z1 (-o out.glb | --in-place)
 //
 // Exit codes: 0 done, 1 the command failed (message on stderr), 2 bad usage.
 
 import { parseArgs } from "node:util";
-import { add, info, move, parseVec, templates, weights } from "./commands";
+import { add, assign, info, move, parseVec, templates, weights } from "./commands";
 import { OPTION_SPECS, flagOf } from "./options";
 
 const USAGE = `trellis-rig: add, inspect and fit skeletons in GLB files
@@ -32,6 +33,12 @@ Commands
                             (nearest bones share it); replaces the current weights
       --method <m>          geodesic (default: measured through the body) | distance
       -o, --output <file> | --in-place
+  assign <model.glb>        Everything inside a box follows one joint 100%
+      --joint <name>        e.g. the hand that holds a staff
+      --box <x0,y0,z0,x1,y1,z1>  Corners in scene units (info shows the model's box)
+      --smooth <f>          Blend beyond the box, as a fraction of the model's size
+                            (0 hard, 0.03 soft, 0.06 softer; max 0.2)
+      -o, --output <file> | --in-place
 
 Common
   --overwrite               Replace an existing output file
@@ -49,14 +56,28 @@ Examples
   trellis-rig info reaper_rig.glb
   trellis-rig move reaper_rig.glb --joint hand_l --by 0,-0.04,0 --in-place
   trellis-rig weights reaper_rig.glb --in-place
+  trellis-rig assign reaper_rig.glb --joint hand_r --box -0.7,0,-0.6,-0.33,1.2,0.6 --smooth 0.03 --in-place
 `;
 
 class UsageError extends Error {}
 
+/** Let number lists start with a minus ("--box -0.7,0,..."): Node's parser would read that as a flag. */
+function joinNumberArgs(argv: string[]): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < argv.length; i++) {
+    const next = argv[i + 1];
+    if (["--box", "--by", "--to"].includes(argv[i]) && next !== undefined && /^-[\d.]/.test(next)) {
+      out.push(`${argv[i]}=${next}`);
+      i++;
+    } else out.push(argv[i]);
+  }
+  return out;
+}
+
 function main(argv: string[]): number {
   const optionFlags = Object.fromEntries(OPTION_SPECS.map((s) => [flagOf(s.key), { type: "string" as const }]));
   const { values, positionals } = parseArgs({
-    args: argv,
+    args: joinNumberArgs(argv),
     allowPositionals: true,
     strict: true,
     options: {
@@ -71,6 +92,8 @@ function main(argv: string[]): number {
       "in-place": { type: "boolean" },
       json: { type: "boolean" },
       method: { type: "string" },
+      box: { type: "string" },
+      smooth: { type: "string" },
       help: { type: "boolean", short: "h" },
     },
   });
@@ -145,8 +168,19 @@ function main(argv: string[]): number {
       );
       return 0;
     }
+    case "assign": {
+      if (!values.joint) throw new UsageError("assign needs --joint");
+      if (!values.box) throw new UsageError("assign needs --box x0,y0,z0,x1,y1,z1");
+      const v = values.box.split(/[,\s]+/).filter(Boolean).map(Number);
+      if (v.length !== 6 || v.some((n) => !Number.isFinite(n))) throw new UsageError("--box needs six numbers: x0,y0,z0,x1,y1,z1");
+      const smooth = values.smooth === undefined ? 0 : Number(values.smooth);
+      if (!Number.isFinite(smooth)) throw new UsageError("--smooth needs a number, e.g. 0.03");
+      const r = assign({ input: needFile(), joint: values.joint, min: v.slice(0, 3), max: v.slice(3), smooth, output: values.output, inPlace: values["in-place"], overwrite: values.overwrite });
+      print(r, () => `wrote ${r.output}\n${r.vertices} vertices now follow ${r.joint} fully${r.blended ? `, ${r.blended} around them blend in` : ""}`);
+      return 0;
+    }
     default:
-      throw new UsageError(`unknown command "${command}" (templates, info, add, move, weights)`);
+      throw new UsageError(`unknown command "${command}" (templates, info, add, move, weights, assign)`);
   }
 }
 
